@@ -6,7 +6,7 @@ from app.services.model_registry import ModelRegistry, RegisteredModel
 
 
 class FailoverService:
-    """Determines eligible fallback models and retryability for LLM failures."""
+    """Determines eligible Bedrock fallback models and retryability for transient failures."""
 
     def __init__(self, settings: Settings, model_registry: ModelRegistry) -> None:
         self._settings = settings
@@ -21,17 +21,14 @@ class FailoverService:
         return self.enabled and error.retryable
 
     def get_candidate_chain(self, primary: RegisteredModel) -> list[RegisteredModel]:
-        """Build ordered execution list starting with primary, then eligible fallbacks."""
+        """Build ordered execution list starting with primary, plus optional configured fallback."""
         candidates: list[RegisteredModel] = [primary]
         if not self.enabled:
             return candidates
 
-        seen_ids = {primary.id}
-        for provider_name in self._settings.llm_failover_order:
-            entry = self._model_registry.get_by_provider(provider_name)
-            if entry is None or entry.id in seen_ids:
-                continue
-            if self._model_registry.is_available(entry):
-                candidates.append(entry)
-                seen_ids.add(entry.id)
+        fallback_id = self._settings.bedrock_fallback_model.strip()
+        if fallback_id and fallback_id != primary.id:
+            fallback_entry = self._model_registry.get_entry(fallback_id)
+            if fallback_entry is not None and self._model_registry.is_available(fallback_entry):
+                candidates.append(fallback_entry)
         return candidates

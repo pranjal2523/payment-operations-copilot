@@ -36,7 +36,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const apiClient = {
   getHealth: () => requestJson<HealthResponse>("/api/v1/health"),
-  getModels: () => requestJson<ModelsResponse>("/api/v1/models"),
+  getModels: (refresh = false) =>
+    requestJson<ModelsResponse>(refresh ? "/api/v1/models?refresh=true" : "/api/v1/models"),
   getConversations: () => requestJson<ConversationListResponse>("/api/v1/conversations"),
   getConversation: (conversationId: string) =>
     requestJson<ConversationDetailResponse>(`/api/v1/conversations/${conversationId}`),

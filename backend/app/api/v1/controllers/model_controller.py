@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from app.core.dependencies import get_model_registry
 from app.schemas.model import ModelsResponse
@@ -11,7 +11,9 @@ router = APIRouter(prefix="/models", tags=["models"])
 
 @router.get("", response_model=ModelsResponse)
 async def list_models(
+    refresh: bool = Query(default=False, description="Force refresh of Bedrock model catalog"),
     model_registry: ModelRegistry = Depends(get_model_registry),
 ) -> ModelsResponse:
-    """Return registered models and their current availability."""
-    return ModelsResponse(models=model_registry.list_models())
+    """Return available AWS Bedrock models with Qwen selected by default."""
+    models = await model_registry.list_models_async(refresh=refresh)
+    return ModelsResponse(models=models)

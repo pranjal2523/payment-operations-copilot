@@ -24,9 +24,21 @@ export function ChatPage() {
 
   const modelsQuery = useQuery({
     queryKey: ["models"],
-    queryFn: apiClient.getModels,
+    queryFn: () => apiClient.getModels(false),
     staleTime: 60_000,
   });
+
+  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
+
+  const handleRefreshModels = async () => {
+    setIsRefreshingModels(true);
+    try {
+      await apiClient.getModels(true);
+      await modelsQuery.refetch();
+    } finally {
+      setIsRefreshingModels(false);
+    }
+  };
 
   const conversationsQuery = useQuery({
     queryKey: ["conversations"],
@@ -45,6 +57,12 @@ export function ChatPage() {
     if (!selectedModel && models.length > 0) {
       const preferred =
         models.find((m) => m.is_default && m.available) ??
+        models.find(
+          (m) =>
+            m.available &&
+            (m.provider.toLowerCase() === "qwen" || m.id.toLowerCase().includes("qwen")),
+        ) ??
+        models.find((m) => m.is_default) ??
         models.find((m) => m.available) ??
         models[0];
       if (preferred) {
@@ -275,6 +293,8 @@ export function ChatPage() {
           models={models}
           selectedModel={selectedModel}
           onSelectModel={setSelectedModel}
+          onRefreshModels={() => void handleRefreshModels()}
+          isRefreshingModels={isRefreshingModels}
           isStreaming={isStreaming}
           onSend={(msg) => void sendMessage(msg)}
           onStop={stopStreaming}

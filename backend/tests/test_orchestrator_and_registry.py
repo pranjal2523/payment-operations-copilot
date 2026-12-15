@@ -11,16 +11,15 @@ from app.services.failover_service import FailoverService
 from app.services.llm_orchestrator import LLMOrchestrator
 from app.services.model_registry import ModelRegistry
 from app.services.model_selection_service import ModelSelectionService
-from tests.conftest import StubLLMProvider
+from tests.conftest import StubBedrockProvider
 
 
 def _build_services(
     settings: Settings,
-    stubs: dict[str, StubLLMProvider],
+    stub: StubBedrockProvider,
 ) -> tuple[ModelRegistry, ModelSelectionService, LLMOrchestrator]:
     registry = ProviderRegistry()
-    for stub in stubs.values():
-        registry.register(stub)
+    registry.register(stub)
     model_registry = ModelRegistry(settings, registry)
     selection = ModelSelectionService(model_registry)
     failover = FailoverService(settings, model_registry)
@@ -28,128 +27,91 @@ def _build_services(
     return model_registry, selection, orchestrator
 
 
-def _req(model: str = "gpt-4o-mini") -> LLMRequest:
+def _req(model: str = "qwen.qwen3-32b-v1:0") -> LLMRequest:
     return LLMRequest(model=model, messages=[LLMMessage(role="user", content="Hi")])
 
 
-def test_model_registry_and_selection_with_missing_keys(base_settings: Settings) -> None:
-    stubs = {
-        "openai": StubLLMProvider("openai", configured=True),
-        "anthropic": StubLLMProvider("anthropic", configured=False),
-        "google": StubLLMProvider("google", configured=False),
-    }
-    model_registry, selection, _ = _build_services(base_settings, stubs)
-    models = {m.provider: m for m in model_registry.list_models()}
-
-    assert models["openai"].available is True
-    assert models["openai"].is_default is True
-    assert models["anthropic"].available is False
-    assert models["google"].available is False
-
-    assert selection.resolve_model(None).id == "openai:gpt-4o-mini"
-
-    with pytest.raises(BadRequestError):
-        selection.resolve_model("unknown:model")
+async def test_model_registry_selects_qwen_by_default_and_handles_missing_creds(
+    base_settings: Settings,
+) -> None:
+    # Unconfigured credentials -> available=False, Qwen still default
+    unconfigured_stub = StubBedrockProvider(configured=False)
+    model_registry, selection, _ = _build_services(base_settings, unconfigured_stub)
+    models = await model_registry.list_models_async()
+    default_models = [m for m in models if m.is_default]
+    assert len(default_models) == 1
+    assert "qwen" in default_models[0].id.lower()
+    assert all(m.available is False for m in models)
 
     with pytest.raises(ServiceUnavailableError):
-        selection.resolve_model("anthropic:claude-3-5-sonnet-latest")
+        await selection.resolve_model_async(None)
+
+    # Configured credentials -> discovers models and defaults to Qwen even if listed second
+    configured_stub = StubBedrockProvider(configured=True)
+    model_registry, selection, _ = _build_services(base_settings, configured_stub)
+    discovered = await model_registry.list_models_async()
+    defaults = [m for m in discovered if m.is_default]
+    assert len(defaults) == 1
+    assert defaults[0].id == "qwen.qwen3-32b-v1:0"
+    assert (await selection.resolve_model_async(None)).id == "qwen.qwen3-32b-v1:0"
+
+    with pytest.raises(BadRequestError):
+        await selection.resolve_model_async("unknown.bedrock-model")
 
 
 async def test_failover_on_retryable_generate_error(base_settings: Settings) -> None:
-    stubs = {
-        "openai": StubLLMProvider(
-            "openai",
-            configured=True,
-            generate_error=LLMRetryableError("rate limit", provider="openai", code="rate_limit"),
-        ),
-        "anthropic": StubLLMProvider("anthropic", configured=True, response_text="Fallback Claude"),
-        "google": StubLLMProvider("google", configured=False),
-    }
-    _, selection, orchestrator = _build_services(base_settings, stubs)
-    primary = selection.resolve_model("openai:gpt-4o-mini")
+    stub = StubBedrockProvider(
+        configured=True,
+        generate_error=LLMRetryableError("throttled", provider="bedrock", code="rate_limit"),
+    )
+    _, selection, orchestrator = _build_services(base_settings, stub)
+    primary = await selection.resolve_model_async("qwen.qwen3-32b-v1:0")
 
-    result = await orchestrator.generate(primary, _req())
-    assert result.response.content == "Fallback Claude"
-    assert result.response.provider == "anthropic"
-    assert result.failover_used is True
-    assert result.failover_reason is not None
+    # Both primary and fallback raise same stub error unless fallback succeeds
+    with pytest.raises(ServiceUnavailableError):
+        await orchestrator.generate(primary, _req())
+    # Tried primary + configured fallback (2 calls)
+    assert [r.model for r in stub.recorded_requests] == [
+        "qwen.qwen3-32b-v1:0",
+        "amazon.nova-lite-v1:0",
+    ]
 
 
 async def test_no_failover_on_non_retryable_error(base_settings: Settings) -> None:
-    stubs = {
-        "openai": StubLLMProvider(
-            "openai",
-            configured=True,
-            generate_error=LLMNonRetryableError("bad auth", provider="openai", code="authentication_error"),
-        ),
-        "anthropic": StubLLMProvider("anthropic", configured=True),
-        "google": StubLLMProvider("google", configured=False),
-    }
-    _, selection, orchestrator = _build_services(base_settings, stubs)
-    primary = selection.resolve_model("openai:gpt-4o-mini")
+    stub = StubBedrockProvider(
+        configured=True,
+        generate_error=LLMNonRetryableError("access denied", provider="bedrock", code="authentication_error"),
+    )
+    _, selection, orchestrator = _build_services(base_settings, stub)
+    primary = await selection.resolve_model_async("qwen.qwen3-32b-v1:0")
 
     with pytest.raises(ServiceUnavailableError):
         await orchestrator.generate(primary, _req())
-    assert len(stubs["anthropic"].recorded_requests) == 0
+    assert len(stub.recorded_requests) == 1
 
 
 async def test_no_failover_when_disabled(base_settings: Settings) -> None:
     settings = base_settings.model_copy(update={"llm_failover_enabled": False})
-    stubs = {
-        "openai": StubLLMProvider(
-            "openai",
-            configured=True,
-            generate_error=LLMRetryableError("timeout", provider="openai", code="timeout"),
-        ),
-        "anthropic": StubLLMProvider("anthropic", configured=True),
-        "google": StubLLMProvider("google", configured=False),
-    }
-    _, selection, orchestrator = _build_services(settings, stubs)
-    primary = selection.resolve_model("openai:gpt-4o-mini")
+    stub = StubBedrockProvider(
+        configured=True,
+        generate_error=LLMRetryableError("timeout", provider="bedrock", code="timeout"),
+    )
+    _, selection, orchestrator = _build_services(settings, stub)
+    primary = await selection.resolve_model_async("qwen.qwen3-32b-v1:0")
 
     with pytest.raises(ServiceUnavailableError):
         await orchestrator.generate(primary, _req())
-    assert len(stubs["anthropic"].recorded_requests) == 0
-
-
-async def test_pre_stream_failover_succeeds_without_duplicating_text(base_settings: Settings) -> None:
-    stubs = {
-        "openai": StubLLMProvider(
-            "openai",
-            configured=True,
-            pre_stream_error=LLMRetryableError("503 outage", provider="openai", code="server_error"),
-        ),
-        "anthropic": StubLLMProvider(
-            "anthropic",
-            configured=True,
-            stream_chunks=["Claude ", "streamed ", "ok"],
-        ),
-        "google": StubLLMProvider("google", configured=False),
-    }
-    _, selection, orchestrator = _build_services(base_settings, stubs)
-    primary = selection.resolve_model("openai:gpt-4o-mini")
-
-    chunks = [chunk async for chunk in orchestrator.stream(primary, _req())]
-    deltas = [c.event.text for c in chunks if c.event.type == LLMStreamEventType.DELTA]
-    assert "".join(deltas) == "Claude streamed ok"
-    assert chunks[-1].event.type == LLMStreamEventType.COMPLETED
-    assert chunks[-1].failover_used is True
-    assert chunks[-1].actual_model_id == "anthropic:claude-3-5-sonnet-latest"
+    assert len(stub.recorded_requests) == 1
 
 
 async def test_mid_stream_error_does_not_failover_or_duplicate(base_settings: Settings) -> None:
-    stubs = {
-        "openai": StubLLMProvider(
-            "openai",
-            configured=True,
-            stream_chunks=["Partial ", "ignored"],
-            mid_stream_error=LLMRetryableError("socket drop", provider="openai", code="connection_error"),
-        ),
-        "anthropic": StubLLMProvider("anthropic", configured=True, stream_chunks=["Should not run"]),
-        "google": StubLLMProvider("google", configured=False),
-    }
-    _, selection, orchestrator = _build_services(base_settings, stubs)
-    primary = selection.resolve_model("openai:gpt-4o-mini")
+    stub = StubBedrockProvider(
+        configured=True,
+        stream_chunks=["Partial ", "ignored"],
+        mid_stream_error=LLMRetryableError("socket drop", provider="bedrock", code="connection_error"),
+    )
+    _, selection, orchestrator = _build_services(base_settings, stub)
+    primary = await selection.resolve_model_async("qwen.qwen3-32b-v1:0")
 
     chunks = [chunk async for chunk in orchestrator.stream(primary, _req())]
     assert [c.event.type for c in chunks] == [
@@ -158,4 +120,4 @@ async def test_mid_stream_error_does_not_failover_or_duplicate(base_settings: Se
         LLMStreamEventType.ERROR,
     ]
     assert chunks[-1].event.error_code == "connection_error"
-    assert len(stubs["anthropic"].recorded_requests) == 0
+    assert len(stub.recorded_requests) == 1

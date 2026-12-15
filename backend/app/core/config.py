@@ -34,31 +34,22 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
     ]
 
-    # LLM Provider Credentials (never expose outside provider layer)
-    openai_api_key: str = ""
-    anthropic_api_key: str = ""
-    google_api_key: str = ""
-    deepseek_api_key: str = ""
+    # AWS Bedrock Credentials & Region (never expose outside provider layer)
+    aws_region: str = "us-east-1"
+    aws_access_key_id: str = ""
+    aws_secret_access_key: str = ""
+    aws_session_token: str = ""
+    aws_profile: str = ""
 
-    # LLM Defaults & Model IDs
-    default_llm_provider: str = "openai"
-    default_llm_model: str = ""
-    openai_model: str = "gpt-4o-mini"
-    anthropic_model: str = "claude-3-5-sonnet-latest"
-    google_model: str = "gemini-2.5-flash"
-    deepseek_model: str = "deepseek-chat"
-    deepseek_models: Annotated[list[str], NoDecode] = ["deepseek-chat", "deepseek-reasoner"]
-    deepseek_base_url: str = "https://api.deepseek.com"
+    # Bedrock Model Discovery & Defaults
+    bedrock_default_model: str = ""
+    bedrock_discover_models: bool = True
+    bedrock_model_cache_ttl_seconds: int = 300
+    bedrock_fallback_model: str = ""
 
     # Timeouts & Failover
     request_timeout_seconds: float = 60.0
     llm_failover_enabled: bool = True
-    llm_failover_order: Annotated[list[str], NoDecode] = [
-        "openai",
-        "anthropic",
-        "google",
-        "deepseek",
-    ]
 
     system_prompt: str = (
         "You are Payment Operations Copilot, an expert assistant helping engineers "
@@ -81,30 +72,6 @@ class Settings(BaseSettings):
                 return [str(v).strip() for v in parsed if str(v).strip()]
             return [item.strip() for item in raw.split(",") if item.strip()]
         return []
-
-    @field_validator("deepseek_models", mode="before")
-    @classmethod
-    def parse_deepseek_models(cls, value: object) -> list[str]:
-        if isinstance(value, list):
-            return [str(v).strip() for v in value if str(v).strip()]
-        if isinstance(value, str):
-            raw = value.strip()
-            if not raw:
-                return ["deepseek-chat", "deepseek-reasoner"]
-            if raw.startswith("["):
-                parsed = json.loads(raw)
-                return [str(v).strip() for v in parsed if str(v).strip()]
-            return [item.strip() for item in raw.split(",") if item.strip()]
-        return ["deepseek-chat", "deepseek-reasoner"]
-
-    @field_validator("llm_failover_order", mode="before")
-    @classmethod
-    def parse_failover_order(cls, value: object) -> list[str]:
-        if isinstance(value, list):
-            return [str(v).strip().lower() for v in value if str(v).strip()]
-        if isinstance(value, str):
-            return [item.strip().lower() for item in value.split(",") if item.strip()]
-        return ["openai", "anthropic", "google", "deepseek"]
 
 
 @lru_cache

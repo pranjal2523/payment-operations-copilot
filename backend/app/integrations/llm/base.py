@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from typing import Any
 
 from app.schemas.llm import LLMCapabilities, LLMRequest, LLMResponse, LLMStreamEvent
 
@@ -58,3 +59,7 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     def get_capabilities(self) -> LLMCapabilities:
         """Return static capability flags for this provider."""
+
+    async def list_available_models(self) -> list[Any]:
+        """Optional hook for providers supporting dynamic model discovery."""
+        return []

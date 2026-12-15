@@ -1,27 +1,20 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
-import anthropic
-import httpx
-import openai
 import pytest
-from google.genai import errors as genai_errors
+from botocore.exceptions import ClientError, ReadTimeoutError
 
 from app.integrations.llm.base import (
     BaseLLMProvider,
     LLMNonRetryableError,
     LLMRetryableError,
 )
-from app.integrations.llm.providers.anthropic_provider import AnthropicProvider
-from app.integrations.llm.providers.deepseek_provider import DeepSeekProvider
-from app.integrations.llm.providers.gemini_provider import GeminiProvider
-from app.integrations.llm.providers.openai_provider import OpenAIProvider
+from app.integrations.llm.providers.bedrock_provider import BedrockProvider
 from app.schemas.llm import LLMMessage, LLMRequest, LLMStreamEventType
 
 
-def _sample_request(model: str) -> LLMRequest:
+def _sample_request(model: str = "qwen.qwen3-32b-v1:0") -> LLMRequest:
     return LLMRequest(
         model=model,
         system_instructions="Be helpful.",
@@ -29,260 +22,177 @@ def _sample_request(model: str) -> LLMRequest:
     )
 
 
-def _dummy_httpx_response(status_code: int) -> httpx.Response:
-    req = httpx.Request("POST", "https://api.example.com/v1/chat")
-    return httpx.Response(status_code=status_code, request=req)
-
-
-async def test_providers_implement_common_interface() -> None:
-    providers: list[BaseLLMProvider] = [
-        OpenAIProvider(api_key=""),
-        AnthropicProvider(api_key=""),
-        GeminiProvider(api_key=""),
-        DeepSeekProvider(api_key=""),
-    ]
-    for provider in providers:
-        assert isinstance(provider, BaseLLMProvider)
-        assert provider.validate_configuration() is False
-        caps = provider.get_capabilities()
-        assert caps.supports_streaming is True
-        with pytest.raises(LLMNonRetryableError) as exc_info:
-            await provider.generate(_sample_request("test-model"))
-        assert exc_info.value.code == "missing_credentials"
-
-
-async def test_openai_provider_generate_and_stream_with_mocked_sdk() -> None:
-    mock_client = MagicMock()
-    mock_client.chat.completions.create = AsyncMock(
-        return_value=SimpleNamespace(
-            id="chatcmpl-123",
-            model="gpt-4o-mini",
-            choices=[
-                SimpleNamespace(
-                    message=SimpleNamespace(content="UPI is Unified Payments Interface."),
-                    finish_reason="stop",
-                )
-            ],
-            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=8, total_tokens=18),
-        )
+def _client_error(code: str, message: str, status_code: int) -> ClientError:
+    return ClientError(
+        error_response={
+            "Error": {"Code": code, "Message": message},
+            "ResponseMetadata": {"HTTPStatusCode": status_code},
+        },
+        operation_name="Converse",
     )
-    provider = OpenAIProvider(api_key="sk-test", client=mock_client)
+
+
+async def test_bedrock_provider_unconfigured_without_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for env_key in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setattr("boto3.Session.get_credentials", lambda self: None)
+
+    provider = BedrockProvider(region_name="us-east-1")
+    assert isinstance(provider, BaseLLMProvider)
+    assert provider.validate_configuration() is False
+    assert provider.get_capabilities().supports_streaming is True
+
+    with pytest.raises(LLMNonRetryableError) as exc_info:
+        await provider.generate(_sample_request())
+    assert exc_info.value.code == "missing_credentials"
+
+
+async def test_bedrock_provider_generate_and_converse_role_merging() -> None:
+    mock_runtime = MagicMock()
+    mock_runtime.converse.return_value = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "UPI is instant."}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16},
+        "ResponseMetadata": {"RequestId": "req-123"},
+    }
+    provider = BedrockProvider(region_name="us-east-1", runtime_client=mock_runtime)
     assert provider.validate_configuration() is True
 
-    result = await provider.generate(_sample_request("gpt-4o-mini"))
-    assert result.provider == "openai"
-    assert result.content == "UPI is Unified Payments Interface."
-    assert result.usage is not None
-    assert result.usage.total_tokens == 18
+    req = LLMRequest(
+        model="qwen.qwen3-32b-v1:0",
+        system_instructions="System prompt",
+        messages=[
+            LLMMessage(role="user", content="First question"),
+            LLMMessage(role="user", content="Retry question"),
+        ],
+    )
+    res = await provider.generate(req)
+    assert res.provider == "qwen"
+    assert res.content == "UPI is instant."
+    assert res.usage is not None and res.usage.total_tokens == 16
 
-    async def fake_stream():
-        yield SimpleNamespace(
-            id="chatcmpl-stream",
-            model="gpt-4o-mini",
-            choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello "), finish_reason=None)],
-            usage=None,
-        )
-        yield SimpleNamespace(
-            id="chatcmpl-stream",
-            model="gpt-4o-mini",
-            choices=[SimpleNamespace(delta=SimpleNamespace(content="UPI"), finish_reason="stop")],
-            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2, total_tokens=7),
-        )
+    sent_kwargs = mock_runtime.converse.call_args.kwargs
+    assert sent_kwargs["modelId"] == "qwen.qwen3-32b-v1:0"
+    assert sent_kwargs["system"] == [{"text": "System prompt"}]
+    # Consecutive user turns merged for Bedrock Converse alternation rules
+    assert len(sent_kwargs["messages"]) == 1
+    assert len(sent_kwargs["messages"][0]["content"]) == 2
 
-    mock_client.chat.completions.create = AsyncMock(return_value=fake_stream())
-    events = [event async for event in provider.stream(_sample_request("gpt-4o-mini"))]
+
+async def test_bedrock_provider_stream_with_mocked_converse_stream() -> None:
+    mock_runtime = MagicMock()
+    mock_runtime.converse_stream.return_value = {
+        "ResponseMetadata": {"RequestId": "req-stream-1"},
+        "stream": iter(
+            [
+                {"messageStart": {"role": "assistant"}},
+                {"contentBlockDelta": {"delta": {"text": "Hello "}}},
+                {"contentBlockDelta": {"delta": {"text": "Qwen"}}},
+                {"messageStop": {"stopReason": "end_turn"}},
+                {"metadata": {"usage": {"inputTokens": 8, "outputTokens": 2, "totalTokens": 10}}},
+            ]
+        ),
+    }
+
+    provider = BedrockProvider(region_name="us-east-1", runtime_client=mock_runtime)
+    events = [event async for event in provider.stream(_sample_request())]
     assert [e.type for e in events] == [
         LLMStreamEventType.STARTED,
         LLMStreamEventType.DELTA,
-        LLMStreamEventType.USAGE,
         LLMStreamEventType.DELTA,
+        LLMStreamEventType.USAGE,
         LLMStreamEventType.COMPLETED,
     ]
-    assert "".join(e.text or "" for e in events if e.type == LLMStreamEventType.DELTA) == "Hello UPI"
+    assert "".join(e.text or "" for e in events if e.type == LLMStreamEventType.DELTA) == "Hello Qwen"
+    assert events[-1].finish_reason == "end_turn"
 
 
-async def test_openai_provider_error_classification() -> None:
-    mock_client = MagicMock()
-    provider = OpenAIProvider(api_key="sk-test", client=mock_client)
+async def test_bedrock_provider_error_classification() -> None:
+    mock_runtime = MagicMock()
+    provider = BedrockProvider(region_name="us-east-1", runtime_client=mock_runtime)
 
-    mock_client.chat.completions.create = AsyncMock(
-        side_effect=openai.RateLimitError(
-            "rate limited",
-            response=_dummy_httpx_response(429),
-            body=None,
-        )
-    )
+    mock_runtime.converse.side_effect = _client_error("ThrottlingException", "Too fast", 429)
     with pytest.raises(LLMRetryableError):
-        await provider.generate(_sample_request("gpt-4o-mini"))
+        await provider.generate(_sample_request())
 
-    mock_client.chat.completions.create = AsyncMock(
-        side_effect=openai.AuthenticationError(
-            "invalid key",
-            response=_dummy_httpx_response(401),
-            body=None,
-        )
-    )
+    mock_runtime.converse.side_effect = ReadTimeoutError(endpoint_url="https://bedrock-runtime.us-east-1.amazonaws.com")
+    with pytest.raises(LLMRetryableError):
+        await provider.generate(_sample_request())
+
+    mock_runtime.converse.side_effect = _client_error("AccessDeniedException", "Not authorized", 403)
     with pytest.raises(LLMNonRetryableError):
-        await provider.generate(_sample_request("gpt-4o-mini"))
+        await provider.generate(_sample_request())
+
+    mock_runtime.converse.side_effect = _client_error("ValidationException", "Bad input", 400)
+    with pytest.raises(LLMNonRetryableError):
+        await provider.generate(_sample_request())
 
 
-async def test_anthropic_provider_generate_stream_and_errors() -> None:
-    mock_client = MagicMock()
-    mock_client.messages.create = AsyncMock(
-        return_value=SimpleNamespace(
-            id="msg-123",
-            model="claude-3-5-sonnet-latest",
-            content=[SimpleNamespace(type="text", text="Claude response")],
-            stop_reason="end_turn",
-            usage=SimpleNamespace(input_tokens=12, output_tokens=4),
-        )
+async def test_bedrock_provider_model_discovery_sorts_qwen_first() -> None:
+    mock_control = MagicMock()
+    mock_control.list_foundation_models.return_value = {
+        "modelSummaries": [
+            {
+                "modelId": "amazon.nova-lite-v1:0",
+                "modelName": "Nova Lite",
+                "providerName": "Amazon",
+                "inferenceTypesSupported": ["ON_DEMAND"],
+                "responseStreamingSupported": True,
+                "modelLifecycle": {"status": "ACTIVE"},
+            },
+            {
+                "modelId": "qwen.qwen3-32b-v1:0",
+                "modelName": "Qwen3 32B (Dense)",
+                "providerName": "Qwen",
+                "inferenceTypesSupported": ["ON_DEMAND"],
+                "responseStreamingSupported": True,
+                "modelLifecycle": {"status": "ACTIVE"},
+            },
+            {
+                "modelId": "legacy.old-model:0",
+                "modelName": "Old Model",
+                "providerName": "Legacy",
+                "inferenceTypesSupported": ["ON_DEMAND"],
+                "responseStreamingSupported": False,
+                "modelLifecycle": {"status": "LEGACY"},
+            },
+            {
+                "modelId": "provisioned.only:0",
+                "modelName": "Provisioned Only",
+                "providerName": "Meta",
+                "inferenceTypesSupported": ["PROVISIONED"],
+                "responseStreamingSupported": True,
+                "modelLifecycle": {"status": "ACTIVE"},
+            },
+        ]
+    }
+    mock_control.list_inference_profiles.return_value = {
+        "inferenceProfileSummaries": [
+            {
+                "inferenceProfileId": "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+                "inferenceProfileName": "US Claude 3.5 Sonnet v2",
+                "status": "ACTIVE",
+            }
+        ]
+    }
+
+    provider = BedrockProvider(
+        region_name="us-east-1",
+        runtime_client=MagicMock(),
+        control_client=mock_control,
     )
-    provider = AnthropicProvider(api_key="ant-test", client=mock_client)
-    res = await provider.generate(_sample_request("claude-3-5-sonnet-latest"))
-    assert res.provider == "anthropic"
-    assert res.content == "Claude response"
-    assert res.usage is not None and res.usage.total_tokens == 16
-
-    class FakeAnthropicStream:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        @property
-        def text_stream(self):
-            async def _gen():
-                yield "Part 1 "
-                yield "Part 2"
-
-            return _gen()
-
-        async def get_final_message(self):
-            return SimpleNamespace(
-                id="msg-stream",
-                model="claude-3-5-sonnet-latest",
-                stop_reason="end_turn",
-                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
-            )
-
-    mock_client.messages.stream = MagicMock(return_value=FakeAnthropicStream())
-    events = [event async for event in provider.stream(_sample_request("claude-3-5-sonnet-latest"))]
-    assert events[0].type == LLMStreamEventType.STARTED
-    assert "".join(e.text or "" for e in events if e.type == LLMStreamEventType.DELTA) == "Part 1 Part 2"
-    assert events[-1].type == LLMStreamEventType.COMPLETED
-
-    mock_client.messages.create = AsyncMock(
-        side_effect=anthropic.APITimeoutError(
-            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-        )
-    )
-    with pytest.raises(LLMRetryableError):
-        await provider.generate(_sample_request("claude-3-5-sonnet-latest"))
-
-
-async def test_gemini_provider_generate_stream_and_errors() -> None:
-    mock_client = MagicMock()
-    mock_client.aio.models.generate_content = AsyncMock(
-        return_value=SimpleNamespace(
-            text="Gemini response",
-            candidates=[SimpleNamespace(finish_reason="STOP")],
-            usage_metadata=SimpleNamespace(
-                prompt_token_count=9,
-                candidates_token_count=3,
-                total_token_count=12,
-            ),
-        )
-    )
-    provider = GeminiProvider(api_key="gem-test", client=mock_client)
-    res = await provider.generate(_sample_request("gemini-2.5-flash"))
-    assert res.provider == "google"
-    assert res.content == "Gemini response"
-    assert res.usage is not None and res.usage.total_tokens == 12
-
-    async def fake_gem_stream():
-        yield SimpleNamespace(
-            text="Gem ",
-            candidates=[],
-            usage_metadata=None,
-        )
-        yield SimpleNamespace(
-            text="stream",
-            candidates=[SimpleNamespace(finish_reason="STOP")],
-            usage_metadata=SimpleNamespace(
-                prompt_token_count=4,
-                candidates_token_count=2,
-                total_token_count=6,
-            ),
-        )
-
-    mock_client.aio.models.generate_content_stream = AsyncMock(return_value=fake_gem_stream())
-    events = [event async for event in provider.stream(_sample_request("gemini-2.5-flash"))]
-    assert events[0].type == LLMStreamEventType.STARTED
-    assert "".join(e.text or "" for e in events if e.type == LLMStreamEventType.DELTA) == "Gem stream"
-    assert events[-1].type == LLMStreamEventType.COMPLETED
-
-    mock_client.aio.models.generate_content = AsyncMock(
-        side_effect=genai_errors.APIError(429, {"error": {"message": "Quota exceeded"}})
-    )
-    with pytest.raises(LLMRetryableError):
-        await provider.generate(_sample_request("gemini-2.5-flash"))
-
-
-async def test_deepseek_provider_generate_stream_and_reasoner_temperature() -> None:
-    mock_client = MagicMock()
-    mock_client.chat.completions.create = AsyncMock(
-        return_value=SimpleNamespace(
-            id="ds-123",
-            model="deepseek-chat",
-            choices=[
-                SimpleNamespace(
-                    message=SimpleNamespace(content="DeepSeek UPI analysis"),
-                    finish_reason="stop",
-                )
-            ],
-            usage=SimpleNamespace(prompt_tokens=11, completion_tokens=6, total_tokens=17),
-        )
-    )
-    provider = DeepSeekProvider(api_key="ds-test", client=mock_client)
-    assert provider.validate_configuration() is True
-
-    result = await provider.generate(_sample_request("deepseek-chat"))
-    assert result.provider == "deepseek"
-    assert result.content == "DeepSeek UPI analysis"
-    assert mock_client.chat.completions.create.call_args.kwargs["temperature"] == 0.3
-
-    # deepseek-reasoner omits temperature
-    await provider.generate(_sample_request("deepseek-reasoner"))
-    assert mock_client.chat.completions.create.call_args.kwargs["temperature"] is None
-
-    async def fake_ds_stream():
-        yield SimpleNamespace(
-            id="ds-stream",
-            model="deepseek-chat",
-            choices=[SimpleNamespace(delta=SimpleNamespace(content="Deep "), finish_reason=None)],
-            usage=None,
-        )
-        yield SimpleNamespace(
-            id="ds-stream",
-            model="deepseek-chat",
-            choices=[SimpleNamespace(delta=SimpleNamespace(content="Seek"), finish_reason="stop")],
-            usage=SimpleNamespace(prompt_tokens=4, completion_tokens=2, total_tokens=6),
-        )
-
-    mock_client.chat.completions.create = AsyncMock(return_value=fake_ds_stream())
-    events = [event async for event in provider.stream(_sample_request("deepseek-chat"))]
-    assert events[0].type == LLMStreamEventType.STARTED
-    assert "".join(e.text or "" for e in events if e.type == LLMStreamEventType.DELTA) == "Deep Seek"
-    assert events[-1].type == LLMStreamEventType.COMPLETED
-
-    mock_client.chat.completions.create = AsyncMock(
-        side_effect=openai.AuthenticationError(
-            "bad key",
-            response=_dummy_httpx_response(401),
-            body=None,
-        )
-    )
-    with pytest.raises(LLMNonRetryableError) as exc_info:
-        await provider.generate(_sample_request("deepseek-chat"))
-    assert "DeepSeek" in exc_info.value.message
+    models = await provider.list_available_models()
+    assert [m.id for m in models] == [
+        "qwen.qwen3-32b-v1:0",
+        "amazon.nova-lite-v1:0",
+        "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+    ]
+    assert models[0].vendor == "qwen"

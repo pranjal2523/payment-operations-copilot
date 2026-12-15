@@ -83,7 +83,7 @@ class ChatService:
 
     async def handle_chat(self, payload: ChatRequest) -> ChatResponse:
         """Execute a complete non-streaming chat turn and persist both messages."""
-        selected_model = self._model_selection_service.resolve_model(payload.model)
+        selected_model = await self._model_selection_service.resolve_model_async(payload.model)
         conversation = await self._conversation_service.get_or_create_conversation(
             payload.conversation_id,
             payload.message,
@@ -121,7 +121,7 @@ class ChatService:
 
     async def prepare_stream(self, payload: ChatRequest) -> PreparedStreamContext:
         """Validate model & conversation and persist the user message before opening SSE."""
-        selected_model = self._model_selection_service.resolve_model(payload.model)
+        selected_model = await self._model_selection_service.resolve_model_async(payload.model)
         conversation = await self._conversation_service.get_or_create_conversation(
             payload.conversation_id,
             payload.message,
@@ -174,7 +174,7 @@ class ChatService:
         accumulated_parts: list[str] = []
         usage_dict: dict[str, int] | None = None
         finish_reason: str | None = None
-        actual_provider = selected_model.provider
+        actual_provider = selected_model.vendor
         actual_model_id = selected_model.id
         failover_used = False
         failover_reason: str | None = None

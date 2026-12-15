@@ -22,10 +22,16 @@ interface ChatMessageItemProps {
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
-  openai: "OpenAI",
-  anthropic: "Claude",
-  google: "Gemini",
+  qwen: "Qwen",
+  anthropic: "Anthropic",
+  amazon: "Amazon",
+  meta: "Meta",
+  mistral: "Mistral",
+  cohere: "Cohere",
   deepseek: "DeepSeek",
+  ai21: "AI21",
+  openai: "OpenAI",
+  bedrock: "AWS Bedrock",
 };
 
 export function ChatMessageItem({
@@ -110,9 +116,7 @@ export function ChatMessageItem({
                     <span className="rounded-md bg-muted px-2 py-0.5 font-medium text-foreground/80">
                       {providerLabel ? `${providerLabel}` : ""}
                       {providerLabel && message.model ? " · " : ""}
-                      {message.model?.includes(":")
-                        ? message.model.split(":")[1]
-                        : message.model}
+                      {message.model}
                     </span>
                   )}
                   {message.usage_metadata?.total_tokens != null && (

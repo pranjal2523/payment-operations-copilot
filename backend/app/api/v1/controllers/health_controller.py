@@ -32,9 +32,10 @@ async def get_health(
     provider_registry: ProviderRegistry = Depends(get_provider_registry),
     model_registry: ModelRegistry = Depends(get_model_registry),
 ) -> HealthResponse:
-    """Return service health along with Postgres, Redis, and non-secret LLM status."""
+    """Return service health along with Postgres, Redis, and non-secret Bedrock status."""
     db_ok = await check_database_health(session)
     redis_ok = await redis_service.ping()
+    await model_registry.ensure_loaded()
 
     provider_statuses = {
         name: ProviderConfigHealth(configured=provider.validate_configuration())
@@ -47,7 +48,7 @@ async def get_health(
         database=DependencyHealth(status="ok" if db_ok else "unavailable"),
         redis=DependencyHealth(status="ok" if redis_ok else "unavailable"),
         llm=LLMHealthSummary(
-            default_provider=settings.default_llm_provider,
+            default_provider="bedrock",
             default_model=model_registry.get_default_model_id(),
             failover_enabled=settings.llm_failover_enabled,
             providers=provider_statuses,

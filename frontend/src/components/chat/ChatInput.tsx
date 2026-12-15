@@ -8,6 +8,8 @@ interface ChatInputProps {
   models: ModelInfo[];
   selectedModel: string | null;
   onSelectModel: (modelId: string) => void;
+  onRefreshModels?: () => void;
+  isRefreshingModels?: boolean;
   isStreaming: boolean;
   onSend: (message: string) => void;
   onStop: () => void;
@@ -17,6 +19,8 @@ export function ChatInput({
   models,
   selectedModel,
   onSelectModel,
+  onRefreshModels,
+  isRefreshingModels = false,
   isStreaming,
   onSend,
   onStop,
@@ -76,6 +80,8 @@ export function ChatInput({
                 models={models}
                 selectedModel={selectedModel}
                 onSelectModel={onSelectModel}
+                onRefreshModels={onRefreshModels}
+                isRefreshing={isRefreshingModels}
                 disabled={isStreaming}
               />
               {isStreaming && (

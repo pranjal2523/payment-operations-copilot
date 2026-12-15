@@ -1,38 +1,80 @@
 # Payment Operations Copilot
 
-Full-stack AI chat application built with **React + TypeScript + Vite** on the frontend and **FastAPI + SQLAlchemy 2.0 + PostgreSQL + Redis** on the backend, featuring real-time Server-Sent Events (SSE) streaming, conversation persistence, and a loosely coupled multi-provider LLM architecture (**OpenAI**, **Anthropic Claude**, **Google Gemini**) with automatic failover.
+Full-stack AI chat application built with **React + TypeScript + Vite** on the frontend and **FastAPI + SQLAlchemy 2.0 + PostgreSQL + Redis + AWS Bedrock** on the backend, featuring real-time Server-Sent Events (SSE) streaming, conversation persistence, dynamic AWS Bedrock model discovery, and **Qwen selected by default**.
 
 ## Architecture Overview
 
 - **Frontend (`frontend/`)**: React, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query, Lucide React, `react-markdown` + `rehype-highlight`, and Fetch `ReadableStream` SSE client.
-- **Backend (`backend/`)**: FastAPI (`/api/v1`), Pydantic v2, async SQLAlchemy 2.0 (PostgreSQL), async Redis service, and a controller-service-provider LLM abstraction (`OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`) with pre-stream automatic failover.
-- **SDLC Docs (`sdlc/`)**: Requirements breakdown, architecture, API/SSE contract, task list, and traceability matrix.
+- **Backend (`backend/`)**: FastAPI (`/api/v1`), Pydantic v2, async SQLAlchemy 2.0 (PostgreSQL), async Redis service, and `BedrockProvider` (`boto3` `Converse` / `ConverseStream` + `list_foundation_models` / `list_inference_profiles`).
+- **SDLC Docs (`sdlc/`)**: Architecture, API/SSE contract, task breakdown, and traceability matrix.
 
 ## Prerequisites
 
-- **Option A (Full Docker Compose)**: Docker & Docker Compose
-- **Option B (Local App + Docker Infra)**: Docker & Docker Compose (for PostgreSQL + Redis), Python 3.12+, Node.js 20+
+- **Option A (Full Docker Compose)**: Docker & Docker Compose, plus an AWS account with Amazon Bedrock access.
+- **Option B (Local App + Docker Infra)**: Docker & Docker Compose (for PostgreSQL + Redis), Python 3.12+, Node.js 20+, and AWS credentials.
 
-## Environment Setup
+---
 
-1. Copy the root environment template and add at least one LLM provider API key:
+## AWS Bedrock Setup Guide
+
+1. **Choose a Bedrock Region supporting Qwen** (for example: `us-east-1`, `us-west-2`, `ap-south-1`, `ap-northeast-1`, or `eu-west-1`).
+2. **Verify Model Access in AWS Console**:
+   - Open **Amazon Bedrock** in the selected region.
+   - Open **Model catalog** / **Model access** and check that **Qwen** (e.g., `Qwen3 32B`, `Qwen3 235B`, `Qwen3 Coder`) and any other models you want in the dropdown are enabled/accessible. (First-time third-party marketplace models may require a quick EULA / Marketplace subscription acceptance or payment method on the AWS account.)
+3. **Create an IAM User (or IAM Role / SSO Profile) with Least-Privilege Bedrock Permissions**:
+   Attach a policy like:
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Sid": "BedrockModelDiscoveryAndInvoke",
+         "Effect": "Allow",
+         "Action": [
+           "bedrock:ListFoundationModels",
+           "bedrock:ListInferenceProfiles",
+           "bedrock:GetFoundationModel",
+           "bedrock:InvokeModel",
+           "bedrock:InvokeModelWithResponseStream"
+         ],
+         "Resource": "*"
+       },
+       {
+         "Sid": "MarketplaceThirdPartyModelAccess",
+         "Effect": "Allow",
+         "Action": [
+           "aws-marketplace:ViewSubscriptions",
+           "aws-marketplace:Subscribe"
+         ],
+         "Resource": "*"
+       }
+     ]
+   }
+   ```
+4. **Create Access Keys** (for local `.env` / Docker):
+   - In IAM → **Users → Your User → Security credentials → Create access key** (choose *Local code*).
+
+---
+
+## Local Machine Configuration
+
+1. Copy the environment templates:
    ```bash
    cp .env.example .env
-   ```
-2. Copy the frontend environment template:
-   ```bash
    cp frontend/.env.example frontend/.env
    ```
-
-Key environment variables in `.env`:
-- `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DATABASE_URL`
-- `REDIS_URL`
-- `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`
-- `DEFAULT_LLM_PROVIDER`, `DEFAULT_LLM_MODEL`, `OPENAI_MODEL`, `ANTHROPIC_MODEL`, `GOOGLE_MODEL`
-- `LLM_FAILOVER_ENABLED`, `LLM_FAILOVER_ORDER`
-- `BACKEND_CORS_ORIGINS`
-
-> Missing credentials for one or more providers will not prevent the backend from starting; unconfigured providers are marked unavailable in `GET /api/v1/models`.
+2. Add your AWS credentials to `.env`:
+   ```env
+   AWS_REGION=us-east-1
+   AWS_ACCESS_KEY_ID=AKIA...
+   AWS_SECRET_ACCESS_KEY=...
+   # Optional for temporary STS / SSO credentials:
+   AWS_SESSION_TOKEN=
+   # Optional: leave empty to auto-select Qwen by default
+   BEDROCK_DEFAULT_MODEL=
+   BEDROCK_DISCOVER_MODELS=true
+   ```
+   *(If running FastAPI directly on your host machine rather than inside Docker, you can alternatively leave `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` empty and run `aws configure` or set `AWS_PROFILE` to use `~/.aws/credentials`.)*
 
 ---
 
@@ -54,7 +96,6 @@ Key environment variables in `.env`:
    pip install -r requirements.txt
    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
    ```
-   Database tables (`conversations`, `messages`) are initialized automatically on startup via SQLAlchemy 2.0.
 
 3. **Start React Frontend**:
    ```bash
@@ -79,8 +120,8 @@ docker compose up --build
 
 ## API Endpoints (`/api/v1`)
 
-- `GET /api/v1/health` — Service, PostgreSQL, Redis, and non-secret LLM configuration status
-- `GET /api/v1/models` — Registered models with availability and default indicator
+- `GET /api/v1/health` — Service, PostgreSQL, Redis, and non-secret AWS Bedrock configuration status
+- `GET /api/v1/models` — Discovered AWS Bedrock models (`?refresh=true` forces refresh), with Qwen marked `is_default: true`
 - `GET /api/v1/conversations` — List persisted conversations
 - `GET /api/v1/conversations/{conversation_id}` — Fetch conversation with ordered messages
 - `POST /api/v1/chat` — Non-streaming chat completion
@@ -90,13 +131,13 @@ docker compose up --build
 
 ## Running Tests
 
-### Backend Tests (no real API keys required)
+### Backend Tests (mocked `boto3` clients; no AWS credentials required)
 ```bash
 cd backend
 pytest -v
 ```
 
-### Frontend Typecheck, Tests & Build
+### Frontend Tests & Build
 ```bash
 cd frontend
 npm test

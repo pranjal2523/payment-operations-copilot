@@ -27,22 +27,22 @@ describe("WelcomeScreen", () => {
 });
 
 describe("ModelSelector", () => {
-  it("lists models and disables unconfigured ones", () => {
+  it("defaults to the Qwen Bedrock model and shows available options", () => {
     const models: ModelInfo[] = [
       {
-        id: "openai:gpt-4o-mini",
-        provider: "openai",
-        model_name: "gpt-4o-mini",
-        display_name: "OpenAI · gpt-4o-mini",
+        id: "qwen.qwen3-32b-v1:0",
+        provider: "qwen",
+        model_name: "qwen.qwen3-32b-v1:0",
+        display_name: "Qwen · Qwen3 32B",
         available: true,
         supports_streaming: true,
         is_default: true,
       },
       {
-        id: "anthropic:claude-3-5-sonnet-latest",
-        provider: "anthropic",
-        model_name: "claude-3-5-sonnet-latest",
-        display_name: "Claude · claude-3-5-sonnet-latest",
+        id: "amazon.nova-lite-v1:0",
+        provider: "amazon",
+        model_name: "amazon.nova-lite-v1:0",
+        display_name: "Amazon · Nova Lite",
         available: false,
         supports_streaming: true,
         is_default: false,
@@ -53,15 +53,18 @@ describe("ModelSelector", () => {
     render(
       <ModelSelector
         models={models}
-        selectedModel="openai:gpt-4o-mini"
+        selectedModel={null}
         onSelectModel={onSelect}
       />,
     );
 
-    const claudeOption = screen.getByRole("option", {
-      name: /Claude · claude-3-5-sonnet-latest \(Not configured\)/i,
+    const select = screen.getByLabelText("Select AWS Bedrock model") as HTMLSelectElement;
+    expect(select.value).toBe("qwen.qwen3-32b-v1:0");
+
+    const novaOption = screen.getByRole("option", {
+      name: /Amazon · Nova Lite \(AWS not configured\)/i,
     }) as HTMLOptionElement;
-    expect(claudeOption.disabled).toBe(true);
+    expect(novaOption.disabled).toBe(true);
   });
 });
 
