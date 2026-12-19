@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { WelcomeScreen } from "@/components/chat/WelcomeScreen";
-import { ModelSelector } from "@/components/chat/ModelSelector";
+import { ChatInput } from "@/components/chat/ChatInput";
 import { ActivityTimeline } from "@/components/chat/ActivityTimeline";
 import { parseSSEFrame } from "@/services/chatStream";
-import type { ModelInfo } from "@/types/chat";
 
 describe("WelcomeScreen", () => {
   it("renders title, subtitle, and clickable suggested prompts", () => {
@@ -26,45 +25,25 @@ describe("WelcomeScreen", () => {
   });
 });
 
-describe("ModelSelector", () => {
-  it("defaults to the Qwen Bedrock model and shows available options", () => {
-    const models: ModelInfo[] = [
-      {
-        id: "qwen.qwen3-32b-v1:0",
-        provider: "qwen",
-        model_name: "qwen.qwen3-32b-v1:0",
-        display_name: "Qwen · Qwen3 32B",
-        available: true,
-        supports_streaming: true,
-        is_default: true,
-      },
-      {
-        id: "amazon.nova-lite-v1:0",
-        provider: "amazon",
-        model_name: "amazon.nova-lite-v1:0",
-        display_name: "Amazon · Nova Lite",
-        available: false,
-        supports_streaming: true,
-        is_default: false,
-      },
-    ];
-
-    const onSelect = vi.fn();
+describe("ChatInput", () => {
+  it("displays Gemini label and submits on Enter", () => {
+    const onSend = vi.fn();
+    const onStop = vi.fn();
     render(
-      <ModelSelector
-        models={models}
-        selectedModel={null}
-        onSelectModel={onSelect}
+      <ChatInput
+        modelLabel="Gemini · gemini-3.5-flash-lite"
+        isStreaming={false}
+        onSend={onSend}
+        onStop={onStop}
       />,
     );
 
-    const select = screen.getByLabelText("Select AWS Bedrock model") as HTMLSelectElement;
-    expect(select.value).toBe("qwen.qwen3-32b-v1:0");
+    expect(screen.getByText("Gemini · gemini-3.5-flash-lite")).toBeInTheDocument();
 
-    const novaOption = screen.getByRole("option", {
-      name: /Amazon · Nova Lite \(AWS not configured\)/i,
-    }) as HTMLOptionElement;
-    expect(novaOption.disabled).toBe(true);
+    const input = screen.getByLabelText("Chat message input");
+    fireEvent.change(input, { target: { value: "Explain UPI" } });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: false });
+    expect(onSend).toHaveBeenCalledWith("Explain UPI");
   });
 });
 

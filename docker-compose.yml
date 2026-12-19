@@ -1,15 +1,16 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     container_name: payment_copilot_postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-copilot}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-copilot_dev_password}
       POSTGRES_DB: ${POSTGRES_DB:-payment_copilot}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_vector_data:/var/lib/postgresql/data
+      - ./backend/db/init-vector.sql:/docker-entrypoint-initdb.d/10-vector.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-copilot} -d ${POSTGRES_DB:-payment_copilot}"]
       interval: 5s
@@ -43,13 +44,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-copilot}:${POSTGRES_PASSWORD:-copilot_dev_password}@postgres:5432/${POSTGRES_DB:-payment_copilot}
       REDIS_URL: redis://redis:6379/0
       BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS:-["http://localhost:5173","http://localhost:3000"]}
-      AWS_REGION: ${AWS_REGION:-us-east-1}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
-      AWS_PROFILE: ${AWS_PROFILE:-}
-      BEDROCK_DEFAULT_MODEL: ${BEDROCK_DEFAULT_MODEL:-}
-      BEDROCK_DISCOVER_MODELS: ${BEDROCK_DISCOVER_MODELS:-true}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GOOGLE_MODEL: ${GOOGLE_MODEL:-gemini-3.5-flash-lite}
     ports:
       - "8000:8000"
     depends_on:
@@ -78,5 +74,5 @@ services:
         condition: service_healthy
 
 volumes:
-  postgres_data:
+  postgres_vector_data:
   redis_data:

@@ -1,82 +1,93 @@
 # Payment Operations Copilot
 
-Full-stack AI chat application built with **React + TypeScript + Vite** on the frontend and **FastAPI + SQLAlchemy 2.0 + PostgreSQL + Redis + AWS Bedrock** on the backend, featuring real-time Server-Sent Events (SSE) streaming, conversation persistence, dynamic AWS Bedrock model discovery, and **Qwen selected by default**.
+Full-stack AI chat application built with **React + TypeScript + Vite** on the frontend and **FastAPI + SQLAlchemy 2.0 + PostgreSQL + Redis + Google Gemini** on the backend, featuring real-time Server-Sent Events (SSE) streaming and conversation persistence.
 
 ## Architecture Overview
 
 - **Frontend (`frontend/`)**: React, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query, Lucide React, `react-markdown` + `rehype-highlight`, and Fetch `ReadableStream` SSE client.
-- **Backend (`backend/`)**: FastAPI (`/api/v1`), Pydantic v2, async SQLAlchemy 2.0 (PostgreSQL), async Redis service, and `BedrockProvider` (`boto3` `Converse` / `ConverseStream` + `list_foundation_models` / `list_inference_profiles`).
+- **Backend (`backend/`)**: FastAPI (`/api/v1`), Pydantic v2, async SQLAlchemy 2.0 (PostgreSQL), async Redis service, and `GeminiClient` (`google-genai` async SDK).
 - **SDLC Docs (`sdlc/`)**: Architecture, API/SSE contract, task breakdown, and traceability matrix.
 
 ## Prerequisites
 
-- **Option A (Full Docker Compose)**: Docker & Docker Compose, plus an AWS account with Amazon Bedrock access.
-- **Option B (Local App + Docker Infra)**: Docker & Docker Compose (for PostgreSQL + Redis), Python 3.12+, Node.js 20+, and AWS credentials.
+- **Option A (Full Docker Compose)**: Docker & Docker Compose, plus a Google Gemini API key (`GOOGLE_API_KEY`).
+- **Option B (Local App + Docker Infra)**: Docker & Docker Compose (for PostgreSQL + Redis), Python 3.12+, Node.js 20+, and `GOOGLE_API_KEY`.
 
----
+## Environment Setup
 
-## AWS Bedrock Setup Guide
-
-1. **Choose a Bedrock Region supporting Qwen** (for example: `us-east-1`, `us-west-2`, `ap-south-1`, `ap-northeast-1`, or `eu-west-1`).
-2. **Verify Model Access in AWS Console**:
-   - Open **Amazon Bedrock** in the selected region.
-   - Open **Model catalog** / **Model access** and check that **Qwen** (e.g., `Qwen3 32B`, `Qwen3 235B`, `Qwen3 Coder`) and any other models you want in the dropdown are enabled/accessible. (First-time third-party marketplace models may require a quick EULA / Marketplace subscription acceptance or payment method on the AWS account.)
-3. **Create an IAM User (or IAM Role / SSO Profile) with Least-Privilege Bedrock Permissions**:
-   Attach a policy like:
-   ```json
-   {
-     "Version": "2012-10-17",
-     "Statement": [
-       {
-         "Sid": "BedrockModelDiscoveryAndInvoke",
-         "Effect": "Allow",
-         "Action": [
-           "bedrock:ListFoundationModels",
-           "bedrock:ListInferenceProfiles",
-           "bedrock:GetFoundationModel",
-           "bedrock:InvokeModel",
-           "bedrock:InvokeModelWithResponseStream"
-         ],
-         "Resource": "*"
-       },
-       {
-         "Sid": "MarketplaceThirdPartyModelAccess",
-         "Effect": "Allow",
-         "Action": [
-           "aws-marketplace:ViewSubscriptions",
-           "aws-marketplace:Subscribe"
-         ],
-         "Resource": "*"
-       }
-     ]
-   }
-   ```
-4. **Create Access Keys** (for local `.env` / Docker):
-   - In IAM → **Users → Your User → Security credentials → Create access key** (choose *Local code*).
-
----
-
-## Local Machine Configuration
-
-1. Copy the environment templates:
+1. Copy the root environment template and add your Gemini API key:
    ```bash
    cp .env.example .env
+   ```
+   Set:
+   ```env
+   GOOGLE_API_KEY=your-gemini-api-key
+   GOOGLE_MODEL=gemini-3.5-flash-lite
+   ```
+2. Copy the frontend environment template:
+   ```bash
    cp frontend/.env.example frontend/.env
    ```
-2. Add your AWS credentials to `.env`:
-   ```env
-   AWS_REGION=us-east-1
-   AWS_ACCESS_KEY_ID=AKIA...
-   AWS_SECRET_ACCESS_KEY=...
-   # Optional for temporary STS / SSO credentials:
-   AWS_SESSION_TOKEN=
-   # Optional: leave empty to auto-select Qwen by default
-   BEDROCK_DEFAULT_MODEL=
-   BEDROCK_DISCOVER_MODELS=true
-   ```
-   *(If running FastAPI directly on your host machine rather than inside Docker, you can alternatively leave `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` empty and run `aws configure` or set `AWS_PROFILE` to use `~/.aws/credentials`.)*
 
 ---
+
+## PostgreSQL 16 and pgvector
+
+Compose uses the `postgres_vector_data` volume. On first initialization,
+[`init-vector.sql`](backend/db/init-vector.sql) enables pgvector and creates
+`documents` and `document_chunks`. Existing pgvector installations can run
+the same SQL once against the application database. FastAPI still initializes
+the chat tables. Docker services use `postgres:5432`. For a local port
+conflict, set `POSTGRES_HOST_PORT=5433` and use `localhost:5433` in the
+root `.env` database URL. The default host port is 5432.
+
+**Upgrading an older checkout** — The previous `postgres_data` volume is
+separate. Compose does not migrate it automatically. Before switching, pause
+writers and back up the old database with `pg_dump -Fc`. Restore the dump
+with `pg_restore --single-transaction` into a fresh pgvector volume before
+starting FastAPI. Compare chat counts and contents before accepting writes.
+Keep the original volume and dump. Avoid `docker compose down -v` and volume
+pruning. Already migrated installations should skip this restore.
+
+Each chunk stores its model identifier and a variable-length vector. Only
+compare embeddings from the same model and dimension. Document ingestion
+and retrieval are separate from this storage setup.
+
+## Local document ingestion (REQ-025)
+
+Start the migrated PostgreSQL service. From the repository root, use PowerShell
+and the backend virtual environment. Install the extra packages once.
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m pip install -r requirements-ingest.txt
+.\.venv\Scripts\python.exe ingest.py
+```
+
+Place complete text PDFs and UTF-8 Markdown files directly in `backend/docs/new/`.
+Run the last command from `backend` each time. The first nonempty run downloads
+the pinned [E5 model](https://huggingface.co/intfloat/multilingual-e5-small)
+to `backend/.models/`. Inference runs locally on CPU. No Gemini key is needed.
+PDF pages need selectable text. A page without text fails the import so it
+can be checked or processed with OCR. Markdown sections start at ATX headings.
+
+Each page or section is split at up to 480 tokens with a 48-token overlap
+for long sections. The script prefixes passages with `passage: ` for encoding,
+stores their original text, page or heading, fingerprint and normalized
+384-dimensional vector. Future searches should use the same model with
+`query: `. This script does not change chat responses.
+
+To update a document, copy the revision into `new/` with the **exact same
+filename**, including case and extension. The SHA-256 digest, model revision
+and chunker version determine when a full document needs re-embedding.
+Renaming creates a separate database record. Editing an archived file alone
+does not trigger ingestion. Keep separate backups if you need older versions.
+
+After each successful commit the script moves the file to `docs/embedded/`,
+replacing the archived copy. If encoding or the database transaction fails,
+the previous chunks remain. If only archiving fails, fix the file lock or
+permissions and rerun to finish the move without a second write. Check the
+console for failed files left in `new/`. The script exits nonzero on failures.
 
 ## Workflow 1: Run Postgres & Redis in Docker + Backend & Frontend Locally
 
@@ -110,7 +121,7 @@ Full-stack AI chat application built with **React + TypeScript + Vite** on the f
 ## Workflow 2: Run Full Stack via Docker Compose
 
 ```bash
-docker compose up --build
+docker compose up -d --build
 ```
 - Frontend: http://localhost:5173
 - Backend API: http://localhost:8000
@@ -120,18 +131,17 @@ docker compose up --build
 
 ## API Endpoints (`/api/v1`)
 
-- `GET /api/v1/health` — Service, PostgreSQL, Redis, and non-secret AWS Bedrock configuration status
-- `GET /api/v1/models` — Discovered AWS Bedrock models (`?refresh=true` forces refresh), with Qwen marked `is_default: true`
+- `GET /api/v1/health` — Service, PostgreSQL, Redis, and non-secret Gemini configuration status
 - `GET /api/v1/conversations` — List persisted conversations
 - `GET /api/v1/conversations/{conversation_id}` — Fetch conversation with ordered messages
-- `POST /api/v1/chat` — Non-streaming chat completion
+- `POST /api/v1/chat` — Non-streaming Gemini chat completion
 - `POST /api/v1/chat/stream` — Real-time SSE chat stream (`activity`, `stream_started`, `delta`, `usage`, `completed`, `error`)
 
 ---
 
 ## Running Tests
 
-### Backend Tests (mocked `boto3` clients; no AWS credentials required)
+### Backend Tests (mocked `google-genai` SDK; no real API key required)
 ```bash
 cd backend
 pytest -v

@@ -1,26 +1,16 @@
 import { useRef, useState } from "react";
-import { ArrowUp, Loader2, Square } from "lucide-react";
+import { ArrowUp, Loader2, Sparkles, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { ModelSelector } from "@/components/chat/ModelSelector";
-import type { ModelInfo } from "@/types/chat";
 
 interface ChatInputProps {
-  models: ModelInfo[];
-  selectedModel: string | null;
-  onSelectModel: (modelId: string) => void;
-  onRefreshModels?: () => void;
-  isRefreshingModels?: boolean;
+  modelLabel?: string;
   isStreaming: boolean;
   onSend: (message: string) => void;
   onStop: () => void;
 }
 
 export function ChatInput({
-  models,
-  selectedModel,
-  onSelectModel,
-  onRefreshModels,
-  isRefreshingModels = false,
+  modelLabel = "Gemini",
   isStreaming,
   onSend,
   onStop,
@@ -28,8 +18,7 @@ export function ChatInput({
   const [value, setValue] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const hasAvailableModel = models.some((m) => m.available);
-  const canSend = Boolean(value.trim()) && !isStreaming && (models.length === 0 || hasAvailableModel);
+  const canSend = Boolean(value.trim()) && !isStreaming;
 
   const adjustHeight = () => {
     const el = textareaRef.current;
@@ -76,14 +65,10 @@ export function ChatInput({
 
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
             <div className="flex items-center gap-2">
-              <ModelSelector
-                models={models}
-                selectedModel={selectedModel}
-                onSelectModel={onSelectModel}
-                onRefreshModels={onRefreshModels}
-                isRefreshing={isRefreshingModels}
-                disabled={isStreaming}
-              />
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground">
+                <Sparkles className="h-3.5 w-3.5 text-slate-600" />
+                {modelLabel}
+              </span>
               {isStreaming && (
                 <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />

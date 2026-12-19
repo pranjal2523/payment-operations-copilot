@@ -38,3 +38,8 @@ sdlc
 .env*
 AGENTS.md
 
+# Local P-Pay knowledge base
+/backend/docs/
+/backend/.models/
+/db-backups/
+

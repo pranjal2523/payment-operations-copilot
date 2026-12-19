@@ -12,8 +12,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.session import create_engine_and_sessionmaker, init_db_models
-from app.integrations.llm.factory import build_provider_registry
-from app.services.model_registry import ModelRegistry
+from app.integrations.llm.gemini_client import GeminiClient
 from app.services.redis_service import RedisService
 
 logger = logging.getLogger(__name__)
@@ -32,14 +31,12 @@ def create_app(
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         engine, session_factory = create_engine_and_sessionmaker(resolved_settings.database_url)
         redis_service = RedisService(resolved_settings.redis_url)
-        provider_registry = build_provider_registry(resolved_settings)
-        model_registry = ModelRegistry(resolved_settings, provider_registry)
+        gemini_client = GeminiClient(api_key=resolved_settings.google_api_key)
 
         application.state.engine = engine
         application.state.session_factory = session_factory
         application.state.redis_service = redis_service
-        application.state.provider_registry = provider_registry
-        application.state.model_registry = model_registry
+        application.state.gemini_client = gemini_client
 
         await redis_service.connect()
         if init_db_on_startup:
@@ -51,7 +48,7 @@ def create_app(
                     type(exc).__name__,
                 )
 
-        logger.info("Payment Operations Copilot backend started")
+        logger.info("Payment Operations Copilot backend started (Gemini)")
         try:
             yield
         finally:

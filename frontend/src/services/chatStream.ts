@@ -44,7 +44,6 @@ export function parseSSEFrame(rawBlock: string): ChatSSEEvent | null {
 export interface StreamChatOptions {
   conversationId: string | null;
   message: string;
-  model: string | null;
   signal: AbortSignal;
   onEvent: (event: ChatSSEEvent) => void;
 }
@@ -52,7 +51,6 @@ export interface StreamChatOptions {
 export async function streamChatRequest({
   conversationId,
   message,
-  model,
   signal,
   onEvent,
 }: StreamChatOptions): Promise<void> {
@@ -65,7 +63,6 @@ export async function streamChatRequest({
     body: JSON.stringify({
       conversation_id: conversationId,
       message,
-      model,
     }),
     signal,
   });

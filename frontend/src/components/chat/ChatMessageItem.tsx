@@ -2,14 +2,7 @@ import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
-import {
-  AlertTriangle,
-  Bot,
-  Check,
-  Copy,
-  RotateCcw,
-  User,
-} from "lucide-react";
+import { Bot, Check, Copy, RotateCcw, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { ChatMessage } from "@/types/chat";
@@ -20,19 +13,6 @@ interface ChatMessageItemProps {
   canRetry?: boolean;
   onRetry?: () => void;
 }
-
-const PROVIDER_LABELS: Record<string, string> = {
-  qwen: "Qwen",
-  anthropic: "Anthropic",
-  amazon: "Amazon",
-  meta: "Meta",
-  mistral: "Mistral",
-  cohere: "Cohere",
-  deepseek: "DeepSeek",
-  ai21: "AI21",
-  openai: "OpenAI",
-  bedrock: "AWS Bedrock",
-};
 
 export function ChatMessageItem({
   message,
@@ -49,10 +29,6 @@ export function ChatMessageItem({
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
-
-  const providerLabel = message.provider
-    ? PROVIDER_LABELS[message.provider] ?? message.provider
-    : null;
 
   return (
     <div
@@ -79,13 +55,6 @@ export function ChatMessageItem({
           </div>
         ) : (
           <div className="w-full rounded-2xl border border-border bg-card px-4 py-3.5 shadow-sm">
-            {message.failover_used && message.failover_reason && (
-              <div className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-                <span>{message.failover_reason}</span>
-              </div>
-            )}
-
             {isThinking && !message.content ? (
               <div
                 className="flex items-center gap-2 py-1 text-sm text-muted-foreground"
@@ -112,11 +81,9 @@ export function ChatMessageItem({
             {!message.isStreaming && message.content && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
                 <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                  {(providerLabel || message.model) && (
+                  {message.model && (
                     <span className="rounded-md bg-muted px-2 py-0.5 font-medium text-foreground/80">
-                      {providerLabel ? `${providerLabel}` : ""}
-                      {providerLabel && message.model ? " · " : ""}
-                      {message.model}
+                      Gemini · {message.model}
                     </span>
                   )}
                   {message.usage_metadata?.total_tokens != null && (

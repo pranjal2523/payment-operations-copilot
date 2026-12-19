@@ -8,24 +8,22 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 from app.core.config import Settings
+from app.core.exceptions import BadRequestError, ServiceUnavailableError
+from app.integrations.llm.gemini_client import GeminiClient, GeminiError
 from app.models.conversation import Conversation
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.schemas.llm import LLMMessage, LLMRequest, LLMStreamEventType, LLMUsage
 from app.services.conversation_service import ConversationService
-from app.services.llm_orchestrator import LLMOrchestrator
-from app.services.model_registry import RegisteredModel
-from app.services.model_selection_service import ModelSelectionService
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class PreparedStreamContext:
-    """Validated conversation and model context ready for SSE streaming."""
+    """Validated conversation and Gemini request context ready for SSE streaming."""
 
     conversation: Conversation
     user_message_id: str
-    selected_model: RegisteredModel
     llm_request: LLMRequest
 
 
@@ -49,26 +47,23 @@ def _sse_frame(event_name: str, payload: dict[str, object]) -> str:
 
 
 class ChatService:
-    """Coordinates conversation history, model selection, LLM orchestration, and SSE framing."""
+    """Coordinates conversation history, Gemini invocation, and SSE framing."""
 
     def __init__(
         self,
         settings: Settings,
         conversation_service: ConversationService,
-        model_selection_service: ModelSelectionService,
-        orchestrator: LLMOrchestrator,
+        gemini_client: GeminiClient,
     ) -> None:
         self._settings = settings
         self._conversation_service = conversation_service
-        self._model_selection_service = model_selection_service
-        self._orchestrator = orchestrator
+        self._gemini_client = gemini_client
 
-    def _build_llm_request(self, messages: list[LLMMessage], model_name: str) -> LLMRequest:
+    def _build_llm_request(self, messages: list[LLMMessage]) -> LLMRequest:
         return LLMRequest(
-            model=model_name,
+            model=self._settings.google_model,
             system_instructions=self._settings.system_prompt,
             messages=messages,
-            timeout_seconds=self._settings.request_timeout_seconds,
         )
 
     @staticmethod
@@ -81,9 +76,16 @@ class ChatService:
                 history.append(LLMMessage(role=role, content=content))
         return history
 
+    def _ensure_gemini_ready(self) -> None:
+        if not self._gemini_client.is_configured():
+            raise ServiceUnavailableError(
+                "Google Gemini API key is not configured.",
+                code="missing_credentials",
+            )
+
     async def handle_chat(self, payload: ChatRequest) -> ChatResponse:
-        """Execute a complete non-streaming chat turn and persist both messages."""
-        selected_model = await self._model_selection_service.resolve_model_async(payload.model)
+        """Execute a complete non-streaming Gemini chat turn and persist both messages."""
+        self._ensure_gemini_ready()
         conversation = await self._conversation_service.get_or_create_conversation(
             payload.conversation_id,
             payload.message,
@@ -93,35 +95,38 @@ class ChatService:
 
         llm_messages = self._history_to_llm_messages(prior_messages)
         llm_messages.append(LLMMessage(role="user", content=payload.message))
-        llm_request = self._build_llm_request(llm_messages, selected_model.model_name)
+        llm_request = self._build_llm_request(llm_messages)
 
-        result = await self._orchestrator.generate(selected_model, llm_request)
-        usage_dict = _usage_to_dict(result.response.usage)
+        try:
+            result = await self._gemini_client.generate(llm_request)
+        except GeminiError as exc:
+            if not exc.retryable and exc.code == "invalid_request":
+                raise BadRequestError(exc.message, code=exc.code) from exc
+            raise ServiceUnavailableError(exc.message, code=exc.code) from exc
 
+        usage_dict = _usage_to_dict(result.usage)
         assistant_msg = await self._conversation_service.save_assistant_message(
             conversation=conversation,
-            content=result.response.content,
-            provider=result.response.provider,
-            model=result.actual_model_id,
+            content=result.content,
+            provider=result.provider,
+            model=result.model,
             usage_metadata=usage_dict,
-            finish_reason=result.response.finish_reason,
+            finish_reason=result.finish_reason,
         )
 
         return ChatResponse(
             conversation_id=conversation.id,
             message_id=assistant_msg.id,
-            content=result.response.content,
-            provider=result.response.provider,
-            model=result.actual_model_id,
-            finish_reason=result.response.finish_reason,
+            content=result.content,
+            provider=result.provider,
+            model=result.model,
+            finish_reason=result.finish_reason,
             usage_metadata=usage_dict,
-            failover_used=result.failover_used,
-            failover_reason=result.failover_reason,
         )
 
     async def prepare_stream(self, payload: ChatRequest) -> PreparedStreamContext:
-        """Validate model & conversation and persist the user message before opening SSE."""
-        selected_model = await self._model_selection_service.resolve_model_async(payload.model)
+        """Validate Gemini config & conversation and persist the user message before opening SSE."""
+        self._ensure_gemini_ready()
         conversation = await self._conversation_service.get_or_create_conversation(
             payload.conversation_id,
             payload.message,
@@ -134,13 +139,11 @@ class ChatService:
 
         llm_messages = self._history_to_llm_messages(prior_messages)
         llm_messages.append(LLMMessage(role="user", content=payload.message))
-        llm_request = self._build_llm_request(llm_messages, selected_model.model_name)
 
         return PreparedStreamContext(
             conversation=conversation,
             user_message_id=user_msg.id,
-            selected_model=selected_model,
-            llm_request=llm_request,
+            llm_request=self._build_llm_request(llm_messages),
         )
 
     async def stream_chat(
@@ -148,9 +151,8 @@ class ChatService:
         context: PreparedStreamContext,
         is_disconnected: Callable[[], Awaitable[bool]],
     ) -> AsyncIterator[str]:
-        """Yield genuine SSE events for a prepared streaming chat turn."""
+        """Yield genuine SSE events from Gemini and persist assistant message on completion only."""
         conversation = context.conversation
-        selected_model = context.selected_model
         llm_request = context.llm_request
 
         yield _sse_frame(
@@ -165,7 +167,7 @@ class ChatService:
             "activity",
             {
                 "step": "sending_to_model",
-                "label": "Sending request to the language model",
+                "label": "Sending request to Gemini",
                 "status": "in_progress",
             },
         )
@@ -173,15 +175,10 @@ class ChatService:
         pending_assistant_id = str(uuid.uuid4())
         accumulated_parts: list[str] = []
         usage_dict: dict[str, int] | None = None
-        finish_reason: str | None = None
-        actual_provider = selected_model.vendor
-        actual_model_id = selected_model.id
-        failover_used = False
-        failover_reason: str | None = None
         generating_activity_sent = False
 
         try:
-            async for chunk in self._orchestrator.stream(selected_model, llm_request):
+            async for event in self._gemini_client.stream(llm_request):
                 if await is_disconnected():
                     logger.info(
                         "Client disconnected during SSE stream; aborting persistence",
@@ -189,19 +186,12 @@ class ChatService:
                     )
                     return
 
-                event = chunk.event
-                actual_model_id = chunk.actual_model_id
-                failover_used = chunk.failover_used
-                failover_reason = chunk.failover_reason
-                if event.provider:
-                    actual_provider = event.provider
-
                 if event.type == LLMStreamEventType.STARTED:
                     yield _sse_frame(
                         "activity",
                         {
                             "step": "sending_to_model",
-                            "label": "Sending request to the language model",
+                            "label": "Sending request to Gemini",
                             "status": "completed",
                         },
                     )
@@ -211,11 +201,8 @@ class ChatService:
                             "conversation_id": conversation.id,
                             "user_message_id": context.user_message_id,
                             "message_id": pending_assistant_id,
-                            "requested_model": chunk.requested_model_id,
-                            "provider": actual_provider,
-                            "model": actual_model_id,
-                            "failover_used": failover_used,
-                            "failover_reason": failover_reason,
+                            "provider": event.provider,
+                            "model": event.model,
                         },
                     )
                     continue
@@ -241,29 +228,16 @@ class ChatService:
                         yield _sse_frame("usage", usage_dict)
                     continue
 
-                if event.type == LLMStreamEventType.ERROR:
-                    yield _sse_frame(
-                        "error",
-                        {
-                            "code": event.error_code or "stream_error",
-                            "message": event.error_message or "Streaming failed.",
-                            "retryable": event.retryable,
-                            "provider": actual_provider,
-                        },
-                    )
-                    return
-
                 if event.type == LLMStreamEventType.COMPLETED:
                     finish_reason = event.finish_reason or "stop"
                     if event.usage is not None:
                         usage_dict = _usage_to_dict(event.usage) or usage_dict
 
-                    full_content = "".join(accumulated_parts)
                     saved_msg = await self._conversation_service.save_assistant_message(
                         conversation=conversation,
-                        content=full_content,
-                        provider=actual_provider,
-                        model=actual_model_id,
+                        content="".join(accumulated_parts),
+                        provider=event.provider,
+                        model=event.model,
                         usage_metadata=usage_dict,
                         finish_reason=finish_reason,
                     )
@@ -291,12 +265,10 @@ class ChatService:
                             "message_id": saved_msg.id,
                             "role": "assistant",
                             "status": "completed",
-                            "provider": actual_provider,
-                            "model": actual_model_id,
+                            "provider": event.provider,
+                            "model": event.model,
                             "finish_reason": finish_reason,
                             "usage_metadata": usage_dict,
-                            "failover_used": failover_used,
-                            "failover_reason": failover_reason,
                         },
                     )
                     return
@@ -306,6 +278,16 @@ class ChatService:
                 extra={"extra_fields": {"conversation_id": conversation.id}},
             )
             raise
+        except GeminiError as exc:
+            yield _sse_frame(
+                "error",
+                {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": exc.retryable,
+                    "provider": "google",
+                },
+            )
         except Exception as exc:
             logger.exception("Unexpected error during SSE stream: %s", type(exc).__name__)
             yield _sse_frame(
@@ -314,6 +296,6 @@ class ChatService:
                     "code": "stream_internal_error",
                     "message": "An unexpected error occurred while streaming the response.",
                     "retryable": True,
-                    "provider": actual_provider,
+                    "provider": "google",
                 },
             )

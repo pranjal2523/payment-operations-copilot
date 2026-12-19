@@ -34,22 +34,10 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
     ]
 
-    # AWS Bedrock Credentials & Region (never expose outside provider layer)
-    aws_region: str = "us-east-1"
-    aws_access_key_id: str = ""
-    aws_secret_access_key: str = ""
-    aws_session_token: str = ""
-    aws_profile: str = ""
-
-    # Bedrock Model Discovery & Defaults
-    bedrock_default_model: str = ""
-    bedrock_discover_models: bool = True
-    bedrock_model_cache_ttl_seconds: int = 300
-    bedrock_fallback_model: str = ""
-
-    # Timeouts & Failover
+    # Google Gemini Configuration (never expose outside backend)
+    google_api_key: str = ""
+    google_model: str = "gemini-3.5-flash-lite"
     request_timeout_seconds: float = 60.0
-    llm_failover_enabled: bool = True
 
     system_prompt: str = (
         "You are Payment Operations Copilot, an expert assistant helping engineers "

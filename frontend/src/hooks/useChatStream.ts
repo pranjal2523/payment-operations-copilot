@@ -5,13 +5,11 @@ import type { ActivityStep, ChatMessage } from "@/types/chat";
 
 interface UseChatStreamParams {
   conversationId: string | null;
-  selectedModel: string | null;
   onConversationCreated: (newConversationId: string) => void;
 }
 
 export function useChatStream({
   conversationId,
-  selectedModel,
   onConversationCreated,
 }: UseChatStreamParams) {
   const queryClient = useQueryClient();
@@ -22,10 +20,7 @@ export function useChatStream({
   const [isStreaming, setIsStreaming] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [failoverNotice, setFailoverNotice] = useState<string | null>(null);
-  const [activeModel, setActiveModel] = useState<string | null>(null);
 
-  // Sync loaded server messages when switching conversations (outside active stream)
   const syncServerMessages = useCallback(
     (serverMessages: ChatMessage[]) => {
       if (!isStreaming) {
@@ -38,8 +33,6 @@ export function useChatStream({
   const resetTurnUI = useCallback(() => {
     setActivities([]);
     setError(null);
-    setFailoverNotice(null);
-    setActiveModel(null);
   }, []);
 
   useEffect(() => {
@@ -71,7 +64,6 @@ export function useChatStream({
       resetTurnUI();
       setIsStreaming(true);
       setIsThinking(true);
-      setActiveModel(selectedModel);
 
       const nowIso = new Date().toISOString();
       const tempUserId = `temp-user-${Date.now()}`;
@@ -90,7 +82,6 @@ export function useChatStream({
         conversation_id: targetConversationId || "pending",
         role: "assistant",
         content: "",
-        model: selectedModel,
         created_at: nowIso,
         isStreaming: true,
       };
@@ -106,7 +97,6 @@ export function useChatStream({
         await streamChatRequest({
           conversationId: targetConversationId,
           message: trimmed,
-          model: selectedModel,
           signal: controller.signal,
           onEvent: (evt) => {
             if (evt.event === "activity") {
@@ -122,10 +112,6 @@ export function useChatStream({
 
             if (evt.event === "stream_started") {
               resolvedConversationId = evt.data.conversation_id;
-              setActiveModel(evt.data.model);
-              if (evt.data.failover_used && evt.data.failover_reason) {
-                setFailoverNotice(evt.data.failover_reason);
-              }
               setMessages((prev) =>
                 prev.map((msg) => {
                   if (msg.id === tempUserId) {
@@ -141,8 +127,6 @@ export function useChatStream({
                       conversation_id: evt.data.conversation_id,
                       provider: evt.data.provider,
                       model: evt.data.model,
-                      failover_used: evt.data.failover_used,
-                      failover_reason: evt.data.failover_reason,
                     };
                   }
                   return msg;
@@ -201,8 +185,6 @@ export function useChatStream({
                         model: evt.data.model,
                         finish_reason: evt.data.finish_reason,
                         usage_metadata: evt.data.usage_metadata ?? msg.usage_metadata,
-                        failover_used: evt.data.failover_used,
-                        failover_reason: evt.data.failover_reason,
                         isStreaming: false,
                       }
                     : msg,
@@ -235,14 +217,7 @@ export function useChatStream({
         abortControllerRef.current = null;
       }
     },
-    [
-      conversationId,
-      isStreaming,
-      onConversationCreated,
-      queryClient,
-      resetTurnUI,
-      selectedModel,
-    ],
+    [conversationId, isStreaming, onConversationCreated, queryClient, resetTurnUI],
   );
 
   const retryLastPrompt = useCallback(() => {
@@ -260,8 +235,6 @@ export function useChatStream({
     isStreaming,
     isThinking,
     error,
-    failoverNotice,
-    activeModel,
     sendMessage,
     stopStreaming,
     retryLastPrompt,

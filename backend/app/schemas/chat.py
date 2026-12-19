@@ -11,7 +11,6 @@ class ChatRequest(BaseModel):
 
     conversation_id: str | None = None
     message: str = Field(..., min_length=1, max_length=32000)
-    model: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -22,12 +21,10 @@ class ChatResponse(BaseModel):
     role: Literal["assistant"] = "assistant"
     content: str
     status: Literal["completed"] = "completed"
-    provider: str
+    provider: str = "google"
     model: str
     finish_reason: str | None = None
     usage_metadata: dict[str, int] | None = None
-    failover_used: bool = False
-    failover_reason: str | None = None
 
 
 class MessageRead(BaseModel):
@@ -81,19 +78,12 @@ class DependencyHealth(BaseModel):
     status: Literal["ok", "unavailable"]
 
 
-class ProviderConfigHealth(BaseModel):
-    """Non-secret configuration status for an LLM provider."""
-
-    configured: bool
-
-
 class LLMHealthSummary(BaseModel):
-    """Non-secret LLM configuration summary returned by /health."""
+    """Non-secret Gemini configuration summary returned by /health."""
 
-    default_provider: str
-    default_model: str
-    failover_enabled: bool
-    providers: dict[str, ProviderConfigHealth]
+    provider: Literal["google"] = "google"
+    model: str
+    configured: bool
 
 
 class HealthResponse(BaseModel):

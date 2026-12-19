@@ -5,8 +5,8 @@ from typing import Any
 
 from httpx import AsyncClient
 
-from app.integrations.llm.base import LLMRetryableError
-from tests.conftest import StubBedrockProvider
+from app.integrations.llm.gemini_client import GeminiError
+from tests.conftest import StubGeminiClient
 
 
 def _parse_sse(raw_body: str) -> list[tuple[str, dict[str, Any]]]:
@@ -26,8 +26,8 @@ def _parse_sse(raw_body: str) -> list[tuple[str, dict[str, Any]]]:
     return frames
 
 
-async def test_health_and_models_endpoints_default_to_qwen(test_client) -> None:
-    client, _, _ = test_client
+async def test_health_endpoint_reports_gemini_status(test_client) -> None:
+    client, _, app = test_client
 
     health_res = await client.get("/api/v1/health")
     assert health_res.status_code == 200
@@ -35,54 +35,41 @@ async def test_health_and_models_endpoints_default_to_qwen(test_client) -> None:
     assert health["status"] == "ok"
     assert health["database"]["status"] == "ok"
     assert health["redis"]["status"] == "ok"
-    assert health["llm"]["default_provider"] == "bedrock"
-    assert health["llm"]["default_model"] == "qwen.qwen3-32b-v1:0"
-    assert health["llm"]["providers"]["bedrock"]["configured"] is True
+    assert health["llm"] == {
+        "provider": "google",
+        "model": "gemini-3.5-flash-lite",
+        "configured": True,
+    }
 
-    models_res = await client.get("/api/v1/models")
-    assert models_res.status_code == 200
-    models = models_res.json()["models"]
-    assert len(models) == 3
-    defaults = [m for m in models if m["is_default"]]
-    assert len(defaults) == 1
-    assert defaults[0]["id"] == "qwen.qwen3-32b-v1:0"
-    assert defaults[0]["provider"] == "qwen"
-    assert all(m["available"] is True for m in models)
+    app.state.gemini_client = StubGeminiClient(configured=False)
+    unconfigured_res = await client.post("/api/v1/chat", json={"message": "Hello"})
+    assert unconfigured_res.status_code == 503
 
 
-async def test_chat_and_conversation_continuity_across_bedrock_models(test_client) -> None:
+async def test_chat_and_conversation_continuity(test_client) -> None:
     client: AsyncClient
     client, stub, _ = test_client
 
-    # Turn 1 using default Qwen model
     res1 = await client.post("/api/v1/chat", json={"message": "Explain what UPI is"})
     assert res1.status_code == 200
     body1 = res1.json()
-    assert body1["provider"] == "qwen"
-    assert body1["model"] == "qwen.qwen3-32b-v1:0"
-    assert body1["content"] == "Qwen Bedrock reply"
+    assert body1["provider"] == "google"
+    assert body1["model"] == "gemini-3.5-flash-lite"
+    assert body1["content"] == "Gemini UPI explanation"
     conv_id = body1["conversation_id"]
 
-    # Turn 2 switching to Claude on Bedrock in same conversation
     res2 = await client.post(
         "/api/v1/chat",
-        json={
-            "conversation_id": conv_id,
-            "message": "Now compare it with IMPS",
-            "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
-        },
+        json={"conversation_id": conv_id, "message": "Compare it with IMPS"},
     )
     assert res2.status_code == 200
-    body2 = res2.json()
-    assert body2["conversation_id"] == conv_id
-    assert body2["provider"] == "anthropic"
-    assert body2["content"] == "Claude Bedrock reply"
+    assert res2.json()["conversation_id"] == conv_id
 
     last_req = stub.recorded_requests[-1]
     assert [m.content for m in last_req.messages] == [
         "Explain what UPI is",
-        "Qwen Bedrock reply",
-        "Now compare it with IMPS",
+        "Gemini UPI explanation",
+        "Compare it with IMPS",
     ]
 
     list_res = await client.get("/api/v1/conversations")
@@ -91,10 +78,7 @@ async def test_chat_and_conversation_continuity_across_bedrock_models(test_clien
 
     detail_res = await client.get(f"/api/v1/conversations/{conv_id}")
     assert detail_res.status_code == 200
-    messages = detail_res.json()["messages"]
-    assert len(messages) == 4
-    assert messages[1]["provider"] == "qwen"
-    assert messages[3]["provider"] == "anthropic"
+    assert len(detail_res.json()["messages"]) == 4
 
 
 async def test_streaming_chat_success_and_incomplete_stream_not_persisted(test_client) -> None:
@@ -116,19 +100,19 @@ async def test_streaming_chat_success_and_incomplete_stream_not_persisted(test_c
 
     completed_payload = frames[-1][1]
     conv_id = completed_payload["conversation_id"]
-    assert completed_payload["model"] == "qwen.qwen3-32b-v1:0"
+    assert completed_payload["provider"] == "google"
+    assert completed_payload["model"] == "gemini-3.5-flash-lite"
 
     detail = (await client.get(f"/api/v1/conversations/{conv_id}")).json()
     assert len(detail["messages"]) == 2
-    assert detail["messages"][1]["content"] == "Hello from Bedrock"
+    assert detail["messages"][1]["content"] == "Hello from Gemini"
 
     # Mid-stream failure: should NOT persist failed assistant message
-    failing_stub = StubBedrockProvider(
+    app.state.gemini_client = StubGeminiClient(
         configured=True,
         stream_chunks=["Partial ", "text"],
-        mid_stream_error=LLMRetryableError("drop", provider="bedrock", code="connection_error"),
+        stream_error=GeminiError("Rate limit", code="rate_limit", retryable=True),
     )
-    app.state.provider_registry.register(failing_stub)
 
     fail_res = await client.post(
         "/api/v1/chat/stream",

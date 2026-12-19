@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { AlertCircle, AlertTriangle, Menu, RotateCcw } from "lucide-react";
+import { AlertCircle, Menu, RotateCcw } from "lucide-react";
 import { ActivityTimeline } from "@/components/chat/ActivityTimeline";
 import { ChatInput } from "@/components/chat/ChatInput";
 import { ChatMessageItem } from "@/components/chat/ChatMessageItem";
@@ -17,28 +17,15 @@ export function ChatPage() {
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [selectedModel, setSelectedModel] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
 
-  const modelsQuery = useQuery({
-    queryKey: ["models"],
-    queryFn: () => apiClient.getModels(false),
+  const healthQuery = useQuery({
+    queryKey: ["health"],
+    queryFn: apiClient.getHealth,
     staleTime: 60_000,
   });
-
-  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
-
-  const handleRefreshModels = async () => {
-    setIsRefreshingModels(true);
-    try {
-      await apiClient.getModels(true);
-      await modelsQuery.refetch();
-    } finally {
-      setIsRefreshingModels(false);
-    }
-  };
 
   const conversationsQuery = useQuery({
     queryKey: ["conversations"],
@@ -51,26 +38,6 @@ export function ChatPage() {
     enabled: Boolean(conversationId),
   });
 
-  const models = modelsQuery.data?.models ?? [];
-
-  useEffect(() => {
-    if (!selectedModel && models.length > 0) {
-      const preferred =
-        models.find((m) => m.is_default && m.available) ??
-        models.find(
-          (m) =>
-            m.available &&
-            (m.provider.toLowerCase() === "qwen" || m.id.toLowerCase().includes("qwen")),
-        ) ??
-        models.find((m) => m.is_default) ??
-        models.find((m) => m.available) ??
-        models[0];
-      if (preferred) {
-        setSelectedModel(preferred.id);
-      }
-    }
-  }, [models, selectedModel]);
-
   const {
     messages,
     setMessages,
@@ -79,15 +46,12 @@ export function ChatPage() {
     isStreaming,
     isThinking,
     error,
-    failoverNotice,
-    activeModel,
     sendMessage,
     stopStreaming,
     retryLastPrompt,
     resetTurnUI,
   } = useChatStream({
     conversationId,
-    selectedModel,
     onConversationCreated: (newId) => {
       navigate(`/chat/${newId}`, { replace: true });
     },
@@ -145,10 +109,9 @@ export function ChatPage() {
     navigate(`/chat/${id}`);
   };
 
-  const displayedModelInfo = useMemo(() => {
-    const targetId = activeModel || selectedModel;
-    return models.find((m) => m.id === targetId) ?? null;
-  }, [activeModel, models, selectedModel]);
+  const modelLabel = healthQuery.data?.llm.model
+    ? `Gemini · ${healthQuery.data.llm.model}`
+    : "Gemini";
 
   const lastAssistantIndex = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -210,20 +173,18 @@ export function ChatPage() {
             </h2>
           </div>
 
-          {displayedModelInfo && (
-            <div className="flex items-center gap-2 text-xs">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-1 font-medium text-foreground">
-                <span
-                  className={
-                    isStreaming
-                      ? "h-2 w-2 animate-pulse rounded-full bg-emerald-500"
-                      : "h-2 w-2 rounded-full bg-slate-400"
-                  }
-                />
-                {displayedModelInfo.display_name}
-              </span>
-            </div>
-          )}
+          <div className="flex items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-1 font-medium text-foreground">
+              <span
+                className={
+                  isStreaming
+                    ? "h-2 w-2 animate-pulse rounded-full bg-emerald-500"
+                    : "h-2 w-2 rounded-full bg-slate-400"
+                }
+              />
+              {modelLabel}
+            </span>
+          </div>
         </header>
 
         <main
@@ -255,13 +216,6 @@ export function ChatPage() {
                     <ActivityTimeline steps={activities} isStreaming={isStreaming} />
                   )}
 
-                  {failoverNotice && (
-                    <div className="mb-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                      <span>{failoverNotice}</span>
-                    </div>
-                  )}
-
                   {error && (
                     <div
                       role="alert"
@@ -290,11 +244,7 @@ export function ChatPage() {
         </main>
 
         <ChatInput
-          models={models}
-          selectedModel={selectedModel}
-          onSelectModel={setSelectedModel}
-          onRefreshModels={() => void handleRefreshModels()}
-          isRefreshingModels={isRefreshingModels}
+          modelLabel={modelLabel}
           isStreaming={isStreaming}
           onSend={(msg) => void sendMessage(msg)}
           onStop={stopStreaming}

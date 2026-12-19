@@ -7,14 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.db.session import yield_db_session
-from app.integrations.llm.registry import ProviderRegistry
+from app.integrations.llm.gemini_client import GeminiClient
 from app.repositories.conversation_repository import ConversationRepository
 from app.services.chat_service import ChatService
 from app.services.conversation_service import ConversationService
-from app.services.failover_service import FailoverService
-from app.services.llm_orchestrator import LLMOrchestrator
-from app.services.model_registry import ModelRegistry
-from app.services.model_selection_service import ModelSelectionService
 from app.services.redis_service import RedisService
 
 
@@ -29,12 +25,8 @@ def get_redis_service(request: Request) -> RedisService:
     return request.app.state.redis_service
 
 
-def get_provider_registry(request: Request) -> ProviderRegistry:
-    return request.app.state.provider_registry
-
-
-def get_model_registry(request: Request) -> ModelRegistry:
-    return request.app.state.model_registry
+def get_gemini_client(request: Request) -> GeminiClient:
+    return request.app.state.gemini_client
 
 
 def get_conversation_service(
@@ -43,35 +35,13 @@ def get_conversation_service(
     return ConversationService(ConversationRepository(session))
 
 
-def get_model_selection_service(
-    model_registry: ModelRegistry = Depends(get_model_registry),
-) -> ModelSelectionService:
-    return ModelSelectionService(model_registry)
-
-
-def get_failover_service(
-    settings: Settings = Depends(get_settings),
-    model_registry: ModelRegistry = Depends(get_model_registry),
-) -> FailoverService:
-    return FailoverService(settings, model_registry)
-
-
-def get_llm_orchestrator(
-    provider_registry: ProviderRegistry = Depends(get_provider_registry),
-    failover_service: FailoverService = Depends(get_failover_service),
-) -> LLMOrchestrator:
-    return LLMOrchestrator(provider_registry, failover_service)
-
-
 def get_chat_service(
     settings: Settings = Depends(get_settings),
     conversation_service: ConversationService = Depends(get_conversation_service),
-    model_selection_service: ModelSelectionService = Depends(get_model_selection_service),
-    orchestrator: LLMOrchestrator = Depends(get_llm_orchestrator),
+    gemini_client: GeminiClient = Depends(get_gemini_client),
 ) -> ChatService:
     return ChatService(
         settings=settings,
         conversation_service=conversation_service,
-        model_selection_service=model_selection_service,
-        orchestrator=orchestrator,
+        gemini_client=gemini_client,
     )

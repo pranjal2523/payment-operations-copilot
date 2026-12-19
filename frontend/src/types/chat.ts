@@ -4,29 +4,14 @@ export interface UsageMetadata {
   total_tokens?: number;
 }
 
-export interface ModelInfo {
-  id: string;
-  provider: string;
-  model_name: string;
-  display_name: string;
-  available: boolean;
-  supports_streaming: boolean;
-  is_default: boolean;
-}
-
-export interface ModelsResponse {
-  models: ModelInfo[];
-}
-
 export interface HealthResponse {
   status: "ok" | "degraded";
   database: { status: "ok" | "unavailable" };
   redis: { status: "ok" | "unavailable" };
   llm: {
-    default_provider: string;
-    default_model: string;
-    failover_enabled: boolean;
-    providers: Record<string, { configured: boolean }>;
+    provider: "google";
+    model: string;
+    configured: boolean;
   };
 }
 
@@ -51,8 +36,6 @@ export interface ChatMessage {
   usage_metadata?: UsageMetadata | null;
   finish_reason?: string | null;
   created_at: string;
-  failover_used?: boolean;
-  failover_reason?: string | null;
   isStreaming?: boolean;
 }
 
@@ -75,11 +58,8 @@ export interface StreamStartedPayload {
   conversation_id: string;
   user_message_id: string;
   message_id: string;
-  requested_model: string;
   provider: string;
   model: string;
-  failover_used: boolean;
-  failover_reason?: string | null;
 }
 
 export interface StreamCompletedPayload {
@@ -91,8 +71,6 @@ export interface StreamCompletedPayload {
   model: string;
   finish_reason?: string | null;
   usage_metadata?: UsageMetadata | null;
-  failover_used: boolean;
-  failover_reason?: string | null;
 }
 
 export interface StreamErrorPayload {
