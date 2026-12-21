@@ -40,6 +40,9 @@ async def init_db_models(engine: AsyncEngine) -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            # create_all only creates missing tables. Preserve pre-RAG messages.
+            await conn.execute(text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS citations JSON"))
 
 
 async def check_database_health(session: AsyncSession) -> bool:

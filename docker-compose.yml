@@ -38,6 +38,8 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: payment_copilot_backend
+    volumes:
+      - ./backend/.models:/app/.models
     env_file:
       - .env
     environment:

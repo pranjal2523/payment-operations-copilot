@@ -65,6 +65,7 @@ class Message(Base):
     provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
     model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     usage_metadata: Mapped[dict[str, int] | None] = mapped_column(JSON, nullable=True)
+    citations: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     finish_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

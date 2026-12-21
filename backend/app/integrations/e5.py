@@ -39,7 +39,7 @@ def verify_file(path: Path, checksum: str) -> None:
             )
 
 
-class PassageEncoder:
+class E5Encoder:
     def __init__(self) -> None:
         tokenizer = model_file(
             "tokenizer.json",
@@ -55,14 +55,24 @@ class PassageEncoder:
         )
 
     def encode(self, texts: list[str]) -> list[list[float]]:
+        """Encode document passages for ingestion."""
+        return self._encode(texts, "passage: ")
+
+    def encode_query(self, question: str) -> list[float]:
+        question = question.strip()
+        if not question:
+            raise ValueError("Enter a nonempty question")
+        return self._encode([question], "query: ")[0]
+
+    def _encode(self, texts: list[str], prefix: str) -> list[list[float]]:
         vectors = []
         for start in range(0, len(texts), 8):
             batch = self.tokenizer.encode_batch(
-                ["passage: " + t for t in texts[start : start + 8]]
+                [prefix + t for t in texts[start : start + 8]]
             )
             width = max(len(item.ids) for item in batch)
             if width > 512:
-                raise ValueError("Chunk exceeds the E5 token limit")
+                raise ValueError("E5 input including its prefix exceeds 512 tokens")
             for item in batch:
                 item.pad(width, pad_id=1, pad_token="<pad>")
             ids = np.array([item.ids for item in batch], dtype=np.int64)

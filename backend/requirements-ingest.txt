@@ -1,6 +1,2 @@
 -r requirements.txt
 filelock>=3.16,<5
-numpy>=1.26,<3
-onnxruntime>=1.20,<2
-pypdf>=5,<8
-tokenizers>=0.21,<1

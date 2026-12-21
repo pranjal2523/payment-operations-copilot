@@ -36,6 +36,7 @@ def get_conversation_service(
 
 
 def get_chat_service(
+    request: Request,
     settings: Settings = Depends(get_settings),
     conversation_service: ConversationService = Depends(get_conversation_service),
     gemini_client: GeminiClient = Depends(get_gemini_client),
@@ -44,4 +45,5 @@ def get_chat_service(
         settings=settings,
         conversation_service=conversation_service,
         gemini_client=gemini_client,
+        knowledge_base=request.app.state.knowledge_base,
     )

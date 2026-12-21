@@ -14,6 +14,7 @@ from app.models.conversation import Conversation
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.schemas.llm import LLMMessage, LLMRequest, LLMStreamEventType, LLMUsage
 from app.services.conversation_service import ConversationService
+from app.services.grounding import MARKER, Grounding, KnowledgeBase
 
 logger = logging.getLogger(__name__)
 
@@ -54,10 +55,12 @@ class ChatService:
         settings: Settings,
         conversation_service: ConversationService,
         gemini_client: GeminiClient,
+        knowledge_base: KnowledgeBase,
     ) -> None:
         self._settings = settings
         self._conversation_service = conversation_service
         self._gemini_client = gemini_client
+        self._knowledge_base = knowledge_base
 
     def _build_llm_request(self, messages: list[LLMMessage]) -> LLMRequest:
         return LLMRequest(
@@ -67,11 +70,15 @@ class ChatService:
         )
 
     @staticmethod
-    def _history_to_llm_messages(conversation_messages: list[object]) -> list[LLMMessage]:
+    def _history_to_llm_messages(
+        conversation_messages: list[object],
+    ) -> list[LLMMessage]:
         history: list[LLMMessage] = []
         for msg in conversation_messages:
             role = getattr(msg, "role", "user")
             content = getattr(msg, "content", "")
+            if role == "assistant":
+                content = MARKER.sub("", content).strip()
             if role in ("user", "assistant") and content:
                 history.append(LLMMessage(role=role, content=content))
         return history
@@ -85,17 +92,10 @@ class ChatService:
 
     async def handle_chat(self, payload: ChatRequest) -> ChatResponse:
         """Execute a complete non-streaming Gemini chat turn and persist both messages."""
-        self._ensure_gemini_ready()
-        conversation = await self._conversation_service.get_or_create_conversation(
-            payload.conversation_id,
-            payload.message,
-        )
-        prior_messages = list(conversation.messages) if payload.conversation_id else []
-        await self._conversation_service.save_user_message(conversation, payload.message)
-
-        llm_messages = self._history_to_llm_messages(prior_messages)
-        llm_messages.append(LLMMessage(role="user", content=payload.message))
-        llm_request = self._build_llm_request(llm_messages)
+        context = await self.prepare_stream(payload)
+        conversation = context.conversation
+        grounding = Grounding(await self._knowledge_base.search(payload.message))
+        llm_request = grounding.augment(context.llm_request)
 
         try:
             result = await self._gemini_client.generate(llm_request)
@@ -104,10 +104,13 @@ class ChatService:
                 raise BadRequestError(exc.message, code=exc.code) from exc
             raise ServiceUnavailableError(exc.message, code=exc.code) from exc
 
+        content = grounding.feed(result.content, final=True)
+        citations = grounding.citations()
         usage_dict = _usage_to_dict(result.usage)
         assistant_msg = await self._conversation_service.save_assistant_message(
             conversation=conversation,
-            content=result.content,
+            content=content,
+            citations=citations,
             provider=result.provider,
             model=result.model,
             usage_metadata=usage_dict,
@@ -117,7 +120,8 @@ class ChatService:
         return ChatResponse(
             conversation_id=conversation.id,
             message_id=assistant_msg.id,
-            content=result.content,
+            content=content,
+            citations=citations,
             provider=result.provider,
             model=result.model,
             finish_reason=result.finish_reason,
@@ -126,6 +130,8 @@ class ChatService:
 
     async def prepare_stream(self, payload: ChatRequest) -> PreparedStreamContext:
         """Validate Gemini config & conversation and persist the user message before opening SSE."""
+        if not payload.message.strip():
+            raise BadRequestError("Enter a nonempty message.")
         self._ensure_gemini_ready()
         conversation = await self._conversation_service.get_or_create_conversation(
             payload.conversation_id,
@@ -160,6 +166,49 @@ class ChatService:
             {
                 "step": "preparing_request",
                 "label": "Preparing your request",
+                "status": "completed",
+            },
+        )
+        if await is_disconnected():
+            return
+        yield _sse_frame(
+            "activity",
+            {
+                "step": "retrieving_sources",
+                "label": "Searching P-Pay documents",
+                "status": "in_progress",
+            },
+        )
+        try:
+            hits = await self._knowledge_base.search(llm_request.messages[-1].content)
+        except ServiceUnavailableError as exc:
+            yield _sse_frame(
+                "activity",
+                {
+                    "step": "retrieving_sources",
+                    "label": "Document search failed",
+                    "status": "error",
+                },
+            )
+            yield _sse_frame(
+                "error",
+                {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": True,
+                    "provider": None,
+                },
+            )
+            return
+        if await is_disconnected():
+            return
+        grounding = Grounding(hits)
+        llm_request = grounding.augment(llm_request)
+        yield _sse_frame(
+            "activity",
+            {
+                "step": "retrieving_sources",
+                "label": f"Retrieved {len(hits)} passages",
                 "status": "completed",
             },
         )
@@ -218,8 +267,10 @@ class ChatService:
                                 "status": "in_progress",
                             },
                         )
-                    accumulated_parts.append(event.text)
-                    yield _sse_frame("delta", {"text": event.text})
+                    delta = grounding.feed(event.text)
+                    if delta:
+                        accumulated_parts.append(delta)
+                        yield _sse_frame("delta", {"text": delta})
                     continue
 
                 if event.type == LLMStreamEventType.USAGE and event.usage is not None:
@@ -229,6 +280,11 @@ class ChatService:
                     continue
 
                 if event.type == LLMStreamEventType.COMPLETED:
+                    tail = grounding.feed("", final=True)
+                    if tail:
+                        accumulated_parts.append(tail)
+                        yield _sse_frame("delta", {"text": tail})
+                    citations = grounding.citations()
                     finish_reason = event.finish_reason or "stop"
                     if event.usage is not None:
                         usage_dict = _usage_to_dict(event.usage) or usage_dict
@@ -236,6 +292,7 @@ class ChatService:
                     saved_msg = await self._conversation_service.save_assistant_message(
                         conversation=conversation,
                         content="".join(accumulated_parts),
+                        citations=citations,
                         provider=event.provider,
                         model=event.model,
                         usage_metadata=usage_dict,
@@ -263,6 +320,7 @@ class ChatService:
                         {
                             "conversation_id": conversation.id,
                             "message_id": saved_msg.id,
+                            "citations": citations,
                             "role": "assistant",
                             "status": "completed",
                             "provider": event.provider,
@@ -289,7 +347,9 @@ class ChatService:
                 },
             )
         except Exception as exc:
-            logger.exception("Unexpected error during SSE stream: %s", type(exc).__name__)
+            logger.exception(
+                "Unexpected error during SSE stream: %s", type(exc).__name__
+            )
             yield _sse_frame(
                 "error",
                 {

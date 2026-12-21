@@ -2,8 +2,27 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { WelcomeScreen } from "@/components/chat/WelcomeScreen";
 import { ChatInput } from "@/components/chat/ChatInput";
+import { ChatMessageItem } from "@/components/chat/ChatMessageItem";
 import { ActivityTimeline } from "@/components/chat/ActivityTimeline";
 import { parseSSEFrame } from "@/services/chatStream";
+
+it("renders REQ-029 source snapshots from the completion event", () => {
+  const citation = {
+    id: "S1", file_name: "Policy.pdf", page: 3, heading: null,
+    chunk_index: 2, excerpt: "Allow three working days.",
+  };
+  const parsed = parseSSEFrame(`event: completed\ndata: ${JSON.stringify({
+    citations: [citation],
+  })}`);
+  if (parsed?.event !== "completed") throw new Error("Missing completion");
+  render(<ChatMessageItem message={{
+    id: "m1", conversation_id: "c1", role: "assistant", content: "Three days [S1].",
+    created_at: "2026-12-19", citations: parsed.data.citations,
+  }} />);
+  expect(screen.getByRole("region", { name: "Sources" })).toHaveTextContent("Page 3");
+  fireEvent.click(screen.getByText("Policy.pdf", { exact: false }));
+  expect(screen.getByText("Allow three working days.").closest("details")).toHaveAttribute("open");
+});
 
 describe("WelcomeScreen", () => {
   it("renders title, subtitle, and clickable suggested prompts", () => {

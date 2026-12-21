@@ -180,6 +180,7 @@ export function useChatStream({
                     ? {
                         ...msg,
                         id: evt.data.message_id,
+                        citations: evt.data.citations ?? [],
                         conversation_id: evt.data.conversation_id,
                         provider: evt.data.provider,
                         model: evt.data.model,

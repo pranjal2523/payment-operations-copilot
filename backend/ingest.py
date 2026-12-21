@@ -11,13 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import get_settings
 from app.db.session import create_engine_and_sessionmaker
-from app.integrations.e5 import MODEL, REVISION, PassageEncoder
+from app.integrations.e5 import MODEL, REVISION, E5Encoder
 from app.repositories.document_repository import current_count, replace_chunks
 from app.services.document_chunks import sections, split_section
 
 DOCS = Path(__file__).resolve().parent / "docs"
 logger = logging.getLogger(__name__)
-encoder = lru_cache(maxsize=1)(PassageEncoder)
+encoder = lru_cache(maxsize=1)(E5Encoder)
 
 
 async def ingest_file(engine: AsyncEngine, path: Path, archive: Path) -> str:

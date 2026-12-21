@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -119,6 +120,8 @@ async def test_client(
     app.state.session_factory = session_factory
     app.state.redis_service = FakeRedisService(healthy=True)
     app.state.gemini_client = stub
+    app.state.knowledge_base = AsyncMock()
+    app.state.knowledge_base.search.return_value = []
 
     from app.core.config import get_settings
 

@@ -26,7 +26,17 @@ export interface ConversationListResponse {
   conversations: ConversationSummary[];
 }
 
+export interface Citation {
+  id: string;
+  file_name: string;
+  page: number | null;
+  heading: string | null;
+  chunk_index: number;
+  excerpt: string;
+}
+
 export interface ChatMessage {
+  citations?: Citation[] | null;
   id: string;
   conversation_id: string;
   role: "user" | "assistant";
@@ -63,6 +73,7 @@ export interface StreamStartedPayload {
 }
 
 export interface StreamCompletedPayload {
+  citations?: Citation[];
   conversation_id: string;
   message_id: string;
   role: "assistant";

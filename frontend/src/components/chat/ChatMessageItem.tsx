@@ -25,7 +25,12 @@ export function ChatMessageItem({
 
   const handleCopy = async () => {
     if (!message.content) return;
-    await navigator.clipboard.writeText(message.content);
+    const sources = message.citations?.map((source) =>
+      `[${source.id}] ${source.file_name} · ${source.page ? `p. ${source.page}` : source.heading ?? `chunk ${source.chunk_index}`}`
+    );
+    await navigator.clipboard.writeText(
+      sources?.length ? `${message.content}\n\n${sources.join("\n")}` : message.content
+    );
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -76,6 +81,26 @@ export function ChatMessageItem({
                   {message.content}
                 </ReactMarkdown>
               </div>
+            )}
+
+            {!!message.citations?.length && (
+              <section aria-label="Sources" className="mt-4 space-y-1.5 border-t border-border/60 pt-3">
+                <h3 className="text-xs font-semibold text-muted-foreground">Sources</h3>
+                {message.citations.map((source) => (
+                  <details key={source.id} className="rounded-lg bg-muted/60 px-3 py-2 text-xs">
+                    <summary className="cursor-pointer break-words font-medium leading-5">
+                      <span className="mr-1 font-semibold text-primary">[{source.id}]</span>
+                      {source.file_name}
+                      <span className="text-muted-foreground">
+                        {" · "}{source.page ? `Page ${source.page}` : source.heading ?? `Chunk ${source.chunk_index}`}
+                      </span>
+                    </summary>
+                    <blockquote className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap break-words border-l-2 border-border pl-3 leading-5">
+                      {source.excerpt}
+                    </blockquote>
+                  </details>
+                ))}
+              </section>
             )}
 
             {!message.isStreaming && message.content && (

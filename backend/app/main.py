@@ -13,6 +13,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.session import create_engine_and_sessionmaker, init_db_models
 from app.integrations.llm.gemini_client import GeminiClient
+from app.services.grounding import KnowledgeBase
 from app.services.redis_service import RedisService
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ def create_app(
         application.state.session_factory = session_factory
         application.state.redis_service = redis_service
         application.state.gemini_client = gemini_client
+        application.state.knowledge_base = KnowledgeBase(engine)
 
         await redis_service.connect()
         if init_db_on_startup:

@@ -61,6 +61,7 @@ class ConversationService:
         model: str,
         usage_metadata: dict[str, int] | None,
         finish_reason: str | None,
+        citations: list[dict] | None = None,
     ) -> Message:
         message = await self._repository.add_message(
             conversation=conversation,
@@ -70,6 +71,7 @@ class ConversationService:
             model=model,
             usage_metadata=usage_metadata,
             finish_reason=finish_reason,
+            citations=citations,
         )
         await self._repository.commit()
         return message

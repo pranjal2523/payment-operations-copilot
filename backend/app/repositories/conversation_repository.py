@@ -49,6 +49,7 @@ class ConversationRepository:
         model: str | None = None,
         usage_metadata: dict[str, int] | None = None,
         finish_reason: str | None = None,
+        citations: list[dict] | None = None,
     ) -> Message:
         message = Message(
             conversation_id=conversation.id,
@@ -58,6 +59,7 @@ class ConversationRepository:
             model=model,
             usage_metadata=usage_metadata,
             finish_reason=finish_reason,
+            citations=citations,
         )
         conversation.updated_at = datetime.now(UTC)
         self._session.add(message)

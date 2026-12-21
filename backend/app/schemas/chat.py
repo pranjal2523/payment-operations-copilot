@@ -13,6 +13,15 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=32000)
 
 
+class Citation(BaseModel):
+    id: str
+    file_name: str
+    page: int | None
+    heading: str | None
+    chunk_index: int
+    excerpt: str
+
+
 class ChatResponse(BaseModel):
     """Structured response payload for POST /api/v1/chat."""
 
@@ -25,6 +34,7 @@ class ChatResponse(BaseModel):
     model: str
     finish_reason: str | None = None
     usage_metadata: dict[str, int] | None = None
+    citations: list[Citation] = Field(default_factory=list)
 
 
 class MessageRead(BaseModel):
@@ -39,6 +49,7 @@ class MessageRead(BaseModel):
     provider: str | None = None
     model: str | None = None
     usage_metadata: dict[str, int] | None = None
+    citations: list[Citation] | None = None
     finish_reason: str | None = None
     created_at: datetime
 

@@ -2,6 +2,14 @@
 
 Full-stack AI chat application built with **React + TypeScript + Vite** on the frontend and **FastAPI + SQLAlchemy 2.0 + PostgreSQL + Redis + Google Gemini** on the backend, featuring real-time Server-Sent Events (SSE) streaming and conversation persistence.
 
+## Grounded chat (REQ-029)
+
+Read the [RAG walkthrough](backend/README.md) for the complete journey from a
+PDF or Markdown file to a streamed answer with expandable source citations.
+Both chat routes send the current question, history and up to five retrieved
+passages to Gemini. Only indexed documents are searchable. The assistant
+stores cited excerpts with its answer for later review.
+
 ## Architecture Overview
 
 - **Frontend (`frontend/`)**: React, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query, Lucide React, `react-markdown` + `rehype-highlight`, and Fetch `ReadableStream` SSE client.
@@ -75,7 +83,7 @@ Each page or section is split at up to 480 tokens with a 48-token overlap
 for long sections. The script prefixes passages with `passage: ` for encoding,
 stores their original text, page or heading, fingerprint and normalized
 384-dimensional vector. Future searches should use the same model with
-`query: `. This script does not change chat responses.
+`query: `. Newly committed chunks are available to subsequent chat requests.
 
 To update a document, copy the revision into `new/` with the **exact same
 filename**, including case and extension. The SHA-256 digest, model revision
@@ -88,6 +96,59 @@ replacing the archived copy. If encoding or the database transaction fails,
 the previous chunks remain. If only archiving fails, fix the file lock or
 permissions and rerun to finish the move without a second write. Check the
 console for failed files left in `new/`. The script exits nonzero on failures.
+
+## Local retrieval (REQ-026 to REQ-028)
+
+From `backend`, with the ingestion dependencies installed and PostgreSQL
+running, search the already ingested documents in PowerShell.
+
+```powershell
+.\.venv\Scripts\python.exe retrieve.py "How many working days does a UPI refund take?"
+.\.venv\Scripts\python.exe retrieve.py "What is PP-UPI-008?"
+.\.venv\Scripts\python.exe retrieve.py "Who is PP-101?"
+.\.venv\Scripts\python.exe retrieve.py --mode semantic "How long until I get my money back?"
+```
+
+Hybrid search is the default. It takes up to 20 candidates from each
+search and merges matching chunk IDs with reciprocal rank fusion (RRF).
+Each list contributes 1 / (60 + position) starting at position 1, or zero
+when absent. The top five results show both positions and the fused score.
+Ties use ascending chunk ID. The score is not a confidence percentage.
+
+For identifiers like PP-UPI-008 or PP-101, only exact matches to at least
+one requested ID are eligible. Definitions in Markdown headings and merchant
+entries formatted as "name / PP-101 / 4.8 out of 5" precede passing mentions.
+RRF orders each group. Unknown IDs alone return no results.
+
+Explicit semantic mode prints the five closest chunks, including their complete text,
+source, zero-based chunk index, PDF page or Markdown heading, and cosine
+similarity. E5 encodes the question locally with the `query: ` prefix using
+the same model revision as ingestion. The maximum input is 512 tokens
+including the prefix and special tokens. PostgreSQL ranks all compatible
+vectors by cosine distance. Fewer than five eligible chunks yield fewer hits.
+There is no relevance threshold. A high score alone does not establish that
+a passage answers the question. This command does not call Gemini or write
+messages. Set `TEST_RETRIEVAL_DB=1` to enable the optional pytest comparison
+with NumPy against the original P-Pay data.
+
+### Keyword search (REQ-027)
+
+Run these examples from the same backend environment.
+
+~~~powershell
+.\.venv\Scripts\python.exe retrieve.py --mode keyword "What does PP-UPI-008 mean?"
+.\.venv\Scripts\python.exe retrieve.py --mode keyword "UPI refund working days"
+~~~
+
+Keyword mode reads the existing chunk text without running E5 or calling
+Gemini. P-Pay identifiers take precedence. Matching is case-insensitive and
+requires the whole identifier. A definition ranks 2 and a body match ranks 1.
+Other queries use PostgreSQL English full-text search. Common question
+framing and stop words are removed, word endings are normalized and all
+remaining terms must match. The cover density rank rewards nearby terms.
+Up to five matches are printed, with chunk ID breaking ties. No match means
+no results. Keyword ranks and cosine similarities use different scales.
+Use semantic mode alone to compare results for paraphrases or multilingual questions.
 
 ## Workflow 1: Run Postgres & Redis in Docker + Backend & Frontend Locally
 
