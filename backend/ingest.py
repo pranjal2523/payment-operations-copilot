@@ -1,5 +1,6 @@
 """Run from backend with python ingest.py. Only docs/new is scanned."""
 
+import argparse
 import asyncio
 import hashlib
 import logging
@@ -12,7 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.core.config import get_settings
 from app.db.session import create_engine_and_sessionmaker
 from app.integrations.e5 import MODEL, REVISION, E5Encoder
-from app.repositories.document_repository import current_count, replace_chunks
+from app.repositories.document_repository import (
+    backfill_catalog,
+    current_count,
+    replace_chunks,
+)
 from app.services.document_chunks import sections, split_section
 
 DOCS = Path(__file__).resolve().parent / "docs"
@@ -56,18 +61,22 @@ async def ingest_file(engine: AsyncEngine, path: Path, archive: Path) -> str:
     return result
 
 
-async def run(root: Path = DOCS) -> int:
+async def run(root: Path = DOCS, *, metadata_only: bool = False) -> int:
     inbox, archive = root / "new", root / "embedded"
     for folder in (inbox, archive):
         folder.mkdir(parents=True, exist_ok=True)
     failures = 0
     with FileLock(root / ".ingest.lock", timeout=0):
         files = sorted(p for p in inbox.iterdir() if p.is_file())
-        if not files:
+        if not files and not metadata_only:
             print("No new documents.")
             return 0
         engine, _ = create_engine_and_sessionmaker(get_settings().database_url)
         try:
+            updated = await backfill_catalog(engine)
+            print(f"Catalogs generated for {updated} existing documents.")
+            if metadata_only:
+                return 0
             for path in files:
                 try:
                     result = await ingest_file(engine, path, archive)
@@ -86,4 +95,10 @@ async def run(root: Path = DOCS) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(run()))
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--metadata-only",
+        action="store_true",
+        help="Backfill missing catalogs from stored chunks without encoding or moving files",
+    )
+    raise SystemExit(asyncio.run(run(metadata_only=parser.parse_args().metadata_only)))

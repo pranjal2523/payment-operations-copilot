@@ -5,11 +5,12 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from google.genai import types
 from httpx import ASGITransport, AsyncClient
 
 from app.core.config import Settings
 from app.db.session import create_engine_and_sessionmaker, init_db_models
-from app.integrations.llm.gemini_client import GeminiClient, GeminiError
+from app.integrations.llm.gemini_client import GeminiClient, GeminiError, SearchCall
 from app.main import create_app
 from app.schemas.llm import (
     LLMRequest,
@@ -43,15 +44,22 @@ class StubGeminiClient(GeminiClient):
         self,
         *,
         configured: bool = True,
+        search: bool = False,
         response_text: str = "Gemini reply",
         stream_chunks: list[str] | None = None,
         generate_error: GeminiError | None = None,
         stream_error: GeminiError | None = None,
     ) -> None:
         super().__init__(api_key="test-gemini-key" if configured else "")
+        self.search = search
+        self.results = []
         self._configured = configured
         self._response_text = response_text
-        self._stream_chunks = stream_chunks if stream_chunks is not None else ["Hello ", "from ", "Gemini"]
+        self._stream_chunks = (
+            stream_chunks
+            if stream_chunks is not None
+            else ["Hello ", "from ", "Gemini"]
+        )
         self._generate_error = generate_error
         self._stream_error = stream_error
         self.recorded_requests: list[LLMRequest] = []
@@ -59,7 +67,13 @@ class StubGeminiClient(GeminiClient):
     def is_configured(self) -> bool:
         return self._configured
 
-    async def generate(self, request: LLMRequest) -> LLMResponse:
+    async def generate(
+        self, request: LLMRequest, *, allow_search=False, result=None
+    ) -> LLMResponse | SearchCall:
+        if self.search and allow_search:
+            return SearchCall(request.messages[-1].content, types.Content(role="model"))
+        if result:
+            self.results.append(result)
         self.recorded_requests.append(request)
         if self._generate_error is not None:
             raise self._generate_error
@@ -71,7 +85,13 @@ class StubGeminiClient(GeminiClient):
             usage=LLMUsage(input_tokens=10, output_tokens=5, total_tokens=15),
         )
 
-    async def stream(self, request: LLMRequest):
+    async def stream(self, request: LLMRequest, *, allow_search=False, result=None):
+        if self.search and allow_search:
+            yield LLMStreamEvent(type=LLMStreamEventType.STARTED, model=request.model)
+            yield SearchCall(request.messages[-1].content, types.Content(role="model"))
+            return
+        if result:
+            self.results.append(result)
         self.recorded_requests.append(request)
         yield LLMStreamEvent(
             type=LLMStreamEventType.STARTED,
@@ -112,7 +132,9 @@ async def test_client(
     base_settings: Settings,
 ) -> AsyncGenerator[tuple[AsyncClient, StubGeminiClient, Any], None]:
     app = create_app(settings=base_settings, init_db_on_startup=False)
-    engine, session_factory = create_engine_and_sessionmaker("sqlite+aiosqlite:///:memory:")
+    engine, session_factory = create_engine_and_sessionmaker(
+        "sqlite+aiosqlite:///:memory:"
+    )
     await init_db_models(engine)
 
     stub = StubGeminiClient(configured=True, response_text="Gemini UPI explanation")
@@ -127,7 +149,9 @@ async def test_client(
 
     app.dependency_overrides[get_settings] = lambda: base_settings
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         yield client, stub, app
 
     await engine.dispose()

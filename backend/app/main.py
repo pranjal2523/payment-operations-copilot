@@ -14,6 +14,7 @@ from app.core.logging import configure_logging
 from app.db.session import create_engine_and_sessionmaker, init_db_models
 from app.integrations.llm.gemini_client import GeminiClient
 from app.services.grounding import KnowledgeBase
+from app.services.query_planner import QueryPlanner
 from app.services.redis_service import RedisService
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        engine, session_factory = create_engine_and_sessionmaker(resolved_settings.database_url)
+        engine, session_factory = create_engine_and_sessionmaker(
+            resolved_settings.database_url
+        )
         redis_service = RedisService(resolved_settings.redis_url)
         gemini_client = GeminiClient(api_key=resolved_settings.google_api_key)
 
@@ -38,7 +41,9 @@ def create_app(
         application.state.session_factory = session_factory
         application.state.redis_service = redis_service
         application.state.gemini_client = gemini_client
-        application.state.knowledge_base = KnowledgeBase(engine)
+        application.state.knowledge_base = KnowledgeBase(
+            engine, QueryPlanner(gemini_client, resolved_settings.google_rewrite_model)
+        )
 
         await redis_service.connect()
         if init_db_on_startup:

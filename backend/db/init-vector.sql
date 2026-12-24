@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS catalog jsonb;
+
 CREATE TABLE IF NOT EXISTS document_chunks (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     document_id bigint NOT NULL REFERENCES documents(id) ON DELETE CASCADE,

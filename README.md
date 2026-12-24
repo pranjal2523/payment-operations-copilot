@@ -6,8 +6,7 @@ Full-stack AI chat application built with **React + TypeScript + Vite** on the f
 
 Read the [RAG walkthrough](backend/README.md) for the complete journey from a
 PDF or Markdown file to a streamed answer with expandable source citations.
-Both chat routes send the current question, history and up to five retrieved
-passages to Gemini. Only indexed documents are searchable. The assistant
+Both chat routes offer Gemini the native `search_documents` tool. Direct replies skip retrieval. A search returns up to eight labeled passages to Gemini. Only indexed documents are searchable. The assistant
 stores cited excerpts with its answer for later review.
 
 ## Architecture Overview
@@ -97,7 +96,14 @@ the previous chunks remain. If only archiving fails, fix the file lock or
 permissions and rerun to finish the move without a second write. Check the
 console for failed files left in `new/`. The script exits nonzero on failures.
 
-## Local retrieval (REQ-026 to REQ-028)
+## Retrieval (REQ-026 to REQ-028, REQ-031)
+
+When Gemini calls the tool, the backend requests a structured search plan before local hybrid
+search. The original question controls the answer. To inspect the plan and
+rankings from the backend folder, run
+`python retrieve.py --rewrite "tell me about 5 p-pay clients ?"`.
+The flag enables one Gemini call for ordinary questions. Explicit P-Pay IDs
+skip it. See the [worked example](backend/README.md#generic-query-planning-req-031).
 
 From `backend`, with the ingestion dependencies installed and PostgreSQL
 running, search the already ingested documents in PowerShell.
@@ -116,8 +122,7 @@ when absent. The top five results show both positions and the fused score.
 Ties use ascending chunk ID. The score is not a confidence percentage.
 
 For identifiers like PP-UPI-008 or PP-101, only exact matches to at least
-one requested ID are eligible. Definitions in Markdown headings and merchant
-entries formatted as "name / PP-101 / 4.8 out of 5" precede passing mentions.
+one requested ID are eligible. Matching headings and repeated exact occurrences receive priority.
 RRF orders each group. Unknown IDs alone return no results.
 
 Explicit semantic mode prints the five closest chunks, including their complete text,
@@ -127,8 +132,8 @@ the same model revision as ingestion. The maximum input is 512 tokens
 including the prefix and special tokens. PostgreSQL ranks all compatible
 vectors by cosine distance. Fewer than five eligible chunks yield fewer hits.
 There is no relevance threshold. A high score alone does not establish that
-a passage answers the question. This command does not call Gemini or write
-messages. Set `TEST_RETRIEVAL_DB=1` to enable the optional pytest comparison
+a passage answers the question. Without `--plan` or its alias `--rewrite` the CLI runs locally.
+It never writes chat messages. Set `TEST_RETRIEVAL_DB=1` to enable the optional pytest comparison
 with NumPy against the original P-Pay data.
 
 ### Keyword search (REQ-027)
@@ -140,12 +145,13 @@ Run these examples from the same backend environment.
 .\.venv\Scripts\python.exe retrieve.py --mode keyword "UPI refund working days"
 ~~~
 
-Keyword mode reads the existing chunk text without running E5 or calling
-Gemini. P-Pay identifiers take precedence. Matching is case-insensitive and
+Keyword mode reads existing chunk text without running E5.
+P-Pay identifiers take precedence. Matching is case-insensitive and
 requires the whole identifier. A definition ranks 2 and a body match ranks 1.
 Other queries use PostgreSQL English full-text search. Common question
-framing and stop words are removed, word endings are normalized and all
-remaining terms must match. The cover density rank rewards nearby terms.
+framing and stop words are removed and word endings are normalized.
+Partial matches qualify. More matched terms, full matches, nearby words
+and filename matches increase rank. The planner can favor relevant documents and section starts.
 Up to five matches are printed, with chunk ID breaking ties. No match means
 no results. Keyword ranks and cosine similarities use different scales.
 Use semantic mode alone to compare results for paraphrases or multilingual questions.

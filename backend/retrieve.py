@@ -9,7 +9,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import get_settings
 from app.db.session import create_engine_and_sessionmaker
 from app.integrations.e5 import E5Encoder
+from app.integrations.llm.gemini_client import GeminiClient
 from app.repositories.document_repository import KeywordHit
+from app.services.query_planner import QueryPlanner
 from app.services.retrieval import (
     HybridHit,
     retrieve,
@@ -18,15 +20,29 @@ from app.services.retrieval import (
 )
 
 
-async def run(question: str, mode: str = "hybrid") -> None:
-    engine, _ = create_engine_and_sessionmaker(get_settings().database_url)
+async def run(question: str, mode: str = "hybrid", rewrite: bool = False) -> None:
+    settings = get_settings()
+    original = question
+    engine, _ = create_engine_and_sessionmaker(settings.database_url)
+    plan = None
     try:
+        if rewrite:
+            planner = QueryPlanner(
+                GeminiClient(settings.google_api_key), settings.google_rewrite_model
+            )
+            plan = await planner.plan(engine, question, [])
+            print(f"Search plan: {plan.model_dump_json()}")
+            question = plan.query
         if mode == "keyword":
-            hits = await retrieve_keywords(engine, question)
+            hits = await retrieve_keywords(
+                engine, question, original=original, plan=plan
+            )
         elif mode == "semantic":
             hits = await retrieve_semantic(engine, E5Encoder(), question)
         else:
-            hits = await retrieve(engine, E5Encoder(), question)
+            hits = await retrieve(
+                engine, E5Encoder(), question, original=original, plan=plan
+            )
     finally:
         await engine.dispose()
 
@@ -58,6 +74,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("question", help="Question to search for, in quotes")
     parser.add_argument(
+        "--rewrite",
+        "--plan",
+        action="store_true",
+        help="Use Gemini to rewrite the query before searching",
+    )
+    parser.add_argument(
         "--mode", choices=("hybrid", "semantic", "keyword"), default="hybrid"
     )
     args = parser.parse_args()
@@ -65,7 +87,7 @@ if __name__ == "__main__":
         parser.error("Enter a nonempty question")
     sys.stdout.reconfigure(encoding="utf-8")
     try:
-        asyncio.run(run(args.question, args.mode))
+        asyncio.run(run(args.question, args.mode, args.rewrite))
     except ValueError as exc:
         parser.error(str(exc))
     except (SQLAlchemyError, OSError):

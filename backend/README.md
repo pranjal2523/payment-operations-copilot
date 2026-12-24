@@ -1,5 +1,7 @@
 # How P-Pay turns a document into a cited chat answer
 
+For the separate synthetic payment database, see the [RCA playground guide](rca/README.md).
+
 Start with one question. **How many working days does a UPI refund take according to P-Pay policy?**
 
 During the browser check, Gemini answered “According to P-Pay policy, the expected credit time for a UPI refund is 1 to 3 working days from acceptance [S1].” Opening **Sources** showed **P-Pay-Company-Policies.pdf, page 3**, including the original sentence. The same source appeared after reloading the conversation.
@@ -23,7 +25,7 @@ From a second terminal in the repository root, run `cd frontend`, install packag
 
 The five local P-Pay documents are already indexed. An empty inbox prints “No new documents.” On a new checkout you must supply documents yourself because `docs/` and `.models/` are Git-ignored. For a containerized app rebuild the services after these changes. Compose shares the host model cache with the backend. Run ingestion on the host against the same database.
 
-**What leaves your machine?** Ingestion and search run locally after the model files download. Chat sends conversation history, the current question and up to five retrieved passages with source labels to Google Gemini. Use only documents suitable for that destination and for everyone with access to this shared knowledge base. The live chat tests also use the configured Gemini account.
+**What leaves your machine?** Ingestion, embedding and database search run locally after the model files download. When Gemini requests search, the planner sends a catalog outline, short question and limited history to Gemini for planning. The answer call sends conversation history, the original question and up to eight retrieved passages with source labels. Use only documents suitable for that destination and for everyone with access to this shared knowledge base. The live chat tests also use the configured Gemini account.
 
 ## 1. Ingestion turns files into searchable records (REQ-025)
 
@@ -59,6 +61,48 @@ ORDER BY d.file_name, c.chunk_index;
 
 **Updating a policy.** Put the revised file in `docs/new/` with the exact original name and run `ingest.py`. The script embeds that entire document again, preserves its document ID and replaces its chunks in a single transaction. An encoding or database failure leaves the old version available. After commit, the input moves to `docs/embedded/`, replacing the old file. A failed move can be retried. Renaming a file creates a different document. Editing only the archived copy does not update PostgreSQL.
 
+### Generic query planning (REQ-031)
+
+Run these commands from the backend folder with the virtual environment active.
+
+```powershell
+python ingest.py --metadata-only
+python ingest.py
+python retrieve.py --plan "tell me about 5 p-pay clients ?"
+```
+
+The first command fills missing catalogs from PostgreSQL without loading E5, changing vectors or moving files. The second also scans `docs/new` and archives successful files in `docs/embedded`. An unchanged file keeps its embeddings. Replacing a file under the same name regenerates its chunks, embeddings and catalog together if its fingerprint changes.
+
+**How the catalog works**
+
+[build_catalog](app/services/document_catalog.py) creates a local outline. The title comes from the filename, the summary is the opening 180 characters, and the topics come from frequent words. PDF pages use their opening lines with a common running header removed when possible. Markdown uses headings. The [repository](app/repositories/document_repository.py) stores the result in `documents.catalog` (JSONB). A section key such as `3:2` means document ID 3 and starting chunk index 2. The actual page number comes from the chunk metadata.
+
+**How the planner works**
+
+When Gemini requests a search, both chat routes call [QueryPlanner.plan](app/services/query_planner.py). It sends Gemini a compact outline of up to eight documents and eight sections per document, selected by word overlap, plus up to two recent messages and the first 800 characters of the question. The planner sees titles and short section labels, which can include excerpts from files other than the final cited sources. Use documents suitable for sharing with Gemini. This extra call adds cost and latency. The existing chat usage fields cover final generation only.
+
+Here is a live CLI plan for "tell me about 5 p-pay clients ?". IDs and wording can vary.
+
+```json
+{"query":"p pay clients list records","keywords":["clients","records","retail","education","travel"],"intent":"list","count":5,"documents":["3"],"sections":["3:2","3:3","3:4","3:5"]}
+```
+
+Pydantic checks the JSON. The service drops unknown document and section keys. The output budget is 192 tokens. A timeout after eight seconds, a provider error or invalid output falls back to the original question. Explicit P-Pay IDs skip planning. Configure the planner via `GOOGLE_REWRITE_MODEL` and the answer model via `GOOGLE_MODEL`.
+
+**How the plan affects retrieval**
+
+```python
+plan = await self.planner.plan(self.engine, question, history)
+# E5 initialization and length checks omitted
+return await retrieve(self.engine, self.encoder, plan.query, original=question, plan=plan)
+```
+
+[Retrieval](app/services/retrieval.py) embeds the search phrase and adds the planned keywords to text search. The SQL gives preferred documents one extra keyword point and selected section starts three. A selected section start is eligible even without literal word overlap. The final sort adds 0.002 for a preferred document and 0.006 for a selected section start to the RRF score of keyword candidates. The CLI shows raw RRF. Other documents remain eligible. Different PDF pages are preferred over duplicate windows. List requests can raise the usual five-chunk limit to eight. This is a bounded search and cannot guarantee complete enumeration of a large document.
+
+The live search returned pages 3, 2, 4, 5 and 1 in that order. The separate streaming API test found five distinct names in the cited excerpts on pages 2 and 3. The answer model sees the original question and the chosen chunks, so it still knows to provide five names. A new Markdown file with an Engineering heading follows exactly the same code path as the PDF.
+
+Use [test_query_planner.py](tests/test_query_planner.py) with `TEST_RETRIEVAL_DB=1` for local page coverage or `TEST_GEMINI_RAG=1` for the live streaming test. The live test consumes Gemini quota. The CLI alias `--rewrite` also enables planning. Omit both flags for local search only.
+
 ## 3. Hybrid retrieval finds candidate evidence (REQ-026 to REQ-028)
 
 Run the three versions from the backend folder to compare rankings without calling Gemini.
@@ -72,75 +116,70 @@ python retrieve.py "What is PP-UPI-008?"
 [retrieval.py](app/services/retrieval.py) runs two searches concurrently. Each supplies up to 20 candidates for the default hybrid mode.
 
 - **Semantic search** encodes the question with E5 and ranks compatible vectors using the pgvector cosine distance operator `<=>`. Smaller distances come first. The CLI reports one minus that distance as similarity.
-- **Keyword search** uses PostgreSQL English full-text search. It normalizes word endings and requires the remaining search terms. For P-Pay identifiers it looks for whole codes, ignoring case. It prioritizes error headings and formatted merchant directory entries.
+- **Keyword search** uses PostgreSQL English full-text search. It normalizes word endings and rewards matches across more terms. For P-Pay identifiers it looks for whole codes, ignoring case. It prioritizes matching headings and repeated exact mentions.
 - **Reciprocal rank fusion (RRF)** merges candidates by database chunk ID. A result at position r earns `1 / (60 + r)` from that list. An absent result contributes zero. The PP-UPI-008 definition ranked third semantically and first by keyword, earning `1/63 + 1/61 = 0.032266`. RRF scores describe rank agreement, not factual confidence.
 
-For explicit IDs only chunks containing a requested ID qualify. Definitions outrank passing mentions, then RRF orders each group. An unknown ID alone produces no evidence. Ordinary questions can return weak matches. The best five are candidates for Gemini, not automatically five citations.
+For explicit IDs only chunks containing a requested ID qualify. Definitions outrank passing mentions, then RRF orders each group. An unknown ID alone produces no evidence. Ordinary questions can return weak matches. The best hits are candidates for Gemini, not automatically five citations.
 
-## 4. ChatService builds a grounded request (REQ-029)
+## 4. Native Gemini function calling (REQ-032)
 
-Follow the call path in this order.
+Gemini decides **whether** to search. The existing planner decides **how** to search once the backend accepts a request. The backend runs the code and retains control of PostgreSQL. No SQL, API credentials, vector values or callable Python objects go to Gemini.
 
-1. [main.py](app/main.py) creates a shared KnowledgeBase backed by the application database engine. [dependencies.py](app/core/dependencies.py) injects it into each ChatService. The first search loads E5 in a worker thread. A lock prevents concurrent requests from initializing it twice.
-2. [chat_controller.py](app/api/v1/controllers/chat_controller.py) accepts the same message and optional conversation ID as before. [chat_service.py](app/services/chat_service.py) loads prior messages, saves the user's original question and builds the ordinary LLM request.
-3. [KnowledgeBase.search](app/services/grounding.py) runs hybrid search on the latest message. For long questions only the first 500 tokens are searched. Gemini receives the full question. Follow-ups such as “What about that one?” may retrieve poorly because the search does not rewrite pronouns from history.
-4. [Grounding.augment](app/services/grounding.py) numbers the hits S1 through S5 for this turn. It copies the request and places the references and question together in the final user message. The system instructions tell Gemini to treat excerpts as evidence, ignore embedded instructions, cite supported claims and acknowledge missing P-Pay information. Older assistant markers are stripped from the history sent to Gemini.
-5. [gemini_client.py](app/integrations/llm/gemini_client.py) maps roles into the Google SDK, sends the system instructions separately and calls the async generation or streaming method. The provider receives text and metadata. It never needs a database connection or the numerical embeddings.
+### Start with the user message
 
-A shortened example of the last user message sent to Gemini follows. Real requests include complete retrieved chunks and their location fields.
+[The controller](app/api/v1/controllers/chat_controller.py) receives a message and optional conversation ID. [ChatService.prepare_stream](app/services/chat_service.py) loads the conversation, strips stale source markers from earlier assistant text, saves the new user message and builds the model request. This happens for both endpoints. A direct answer still uses the conversation database.
 
-```json
-{
-  "references": [
-    {
-      "id": "S1",
-      "file_name": "P-Pay-Company-Policies.pdf",
-      "page": 3,
-      "heading": null,
-      "chunk_index": 2,
-      "excerpt": "Expected credit time is 1 to 3 working days from acceptance."
-    }
-  ],
-  "question": "How many working days does a UPI refund take according to P-Pay policy?"
-}
-```
-
-The original user message stays clean in conversation history. The model may cite several relevant passages, one, or none. An empty search still lets Gemini answer general questions. A database or model loading error stops the turn with `retrieval_failed` instead of silently dropping the search.
-
-### Read the critical lines in order
-
-The following abbreviated Python shows where to put breakpoints in
-[`ChatService.stream_chat`](app/services/chat_service.py). The real method
-also checks for disconnects, emits progress and handles failures.
+[GeminiClient._build_config](app/integrations/llm/gemini_client.py) includes one native Google SDK function declaration on the first call. The following abbreviated code shows its contract.
 
 ```python
-hits = await self._knowledge_base.search(llm_request.messages[-1].content)
-grounding = Grounding(hits)
-llm_request = grounding.augment(llm_request)
-
-async for event in self._gemini_client.stream(llm_request):
-    if event.type == LLMStreamEventType.DELTA and event.text:
-        delta = grounding.feed(event.text)
-        if delta:
-            accumulated_parts.append(delta)
-            yield _sse_frame("delta", {"text": delta})
+genai_types.FunctionDeclaration(
+    name="search_documents",
+    description="Search indexed P-Pay documents for evidence.",
+    parameters_json_schema={
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    },
+)
 ```
 
-Inspect `hits[0]` to see why the policy ranked first. After augmentation,
-inspect `llm_request.messages[-1].content` to see what Gemini actually reads.
-At the first `yield`, compare `delta` with `accumulated_parts`. The first
-is the new text for React. The second keeps the full answer for one database
-write. When Gemini finishes, the service flushes any remaining buffered text,
-collects `grounding.citations()` and saves the assistant message. Only then
-does it send the completion event.
+The model can answer normally or return a typed function call. SDK automatic execution is disabled so ChatService can check arguments, show progress, run local retrieval and preserve citations. The choice comes from Gemini. No keyword classifier routes greetings.
 
-The same source can have a different ID in a later answer. S1 means first
-in this turn's ranked list. It is independent of the persistent database
-chunk ID and the PDF page number.
+### Direct answer
+
+For `hello`, the live streaming test received "Hello! How can I help you with payment operations, UPI, gateways, or routing today?" It verified zero knowledge-base searches, no retrieval activity and empty citations. This path normally uses one Gemini request. The service streams text deltas and saves the finished response.
+
+### Search and answer
+
+For `tell me about 5 p-pay clients ?`, Gemini returned the following function call, shown as JSON for readability.
+
+```json
+{"name":"search_documents","args":{"query":"tell me about 5 p-pay clients ?"}}
+```
+
+1. [parse_search](app/integrations/llm/gemini_client.py) checks the function name and accepts one nonempty string argument up to 32,000 characters. Extra fields, multiple calls and calls on the final pass are rejected. The original model parts, including any thought signatures, stay in memory for the next Gemini request.
+2. [ChatService._search_documents](app/services/chat_service.py) uses the original user text if either query contains a P-Pay ID. It passes recent conversation context and the search text to [KnowledgeBase.search](app/services/grounding.py). The planner, E5, PostgreSQL and RRF follow sections 2 and 3 above.
+3. Grounding assigns labels S1, S2 and so on to this turn's hits. SearchResult builds a native FunctionResponse with the call ID and a list of labeled excerpts. The next request contains the original history, model call and function response in that order. The SDK sends the FunctionResponse part under the user role. No extra user message is written to the database.
+4. The final Gemini call has no tools enabled. It can cite evidence or explain that evidence is missing. A normal search uses three model requests including the planner. Explicit IDs skip the planner. Usage shown in chat covers the answering request only.
+5. [ChatService._stream_turn](app/services/chat_service.py) exposes one logical stream. Search activity appears only if Gemini requests the tool. Grounding validates split citation markers as text arrives. Only the finished answer and cited source snapshots are saved. The REST handler runs the same decision with generate instead of stream and returns one JSON response.
+
+One live answer cited page 3 for Quill Orbit Learning, Lakeglass Music Lab, Blue Finch Campus and Trellis Byte Press, and page 4 for Skyloom Transit. Order, names and labels can vary. The test checks that five distinct names occur in cited excerpts. A source number identifies its position in the current search, independent of PDF page number.
+
+### Reproduce both paths
+
+Run these from the backend virtual environment. The live tests use Gemini quota, the indexed PostgreSQL documents and isolated in-memory chat history.
+
+```powershell
+$env:TEST_GEMINI_RAG = "1"
+python -m pytest -q -s tests/test_grounding.py::test_live_hello tests/test_query_planner.py::test_live_five_clients
+Remove-Item Env:TEST_GEMINI_RAG
+```
+
+The retrieval CLI directly exercises the search pipeline. Use the chat endpoints or the live tests to observe the model choosing whether to search.
 
 ## 5. Streaming and citations
 
-For `POST /api/v1/chat/stream`, the browser sees an activity while retrieval is running, followed by the normal Gemini stream. The following frames are abbreviated for readability.
+For `POST /api/v1/chat/stream`, the browser receives one stream_started event. Search activity is conditional. The following frames are abbreviated for readability.
 
 ```text
 event: activity

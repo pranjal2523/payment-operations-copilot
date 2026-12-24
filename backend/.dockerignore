@@ -3,3 +3,4 @@ docs
 .venv
 .env
 **/__pycache__
+rca/reports

@@ -88,9 +88,11 @@ async def test_keyword_lookup(monkeypatch, capsys):
         hits = await search.retrieve_keywords(
             engine, "How many working days does a UPI refund take?"
         )
-        assert [h.page for h in hits] == [3, 1]
-        assert all(h.file_name == "P-Pay-Company-Policies.pdf" for h in hits)
+        assert [h.page for h in hits[:2]] == [3, 1]
+        assert all(h.file_name == "P-Pay-Company-Policies.pdf" for h in hits[:2])
         assert hits[0].rank > hits[1].rank > 0
+        partial = await search.retrieve_keywords(engine, "refund UPI nonexistentterm")
+        assert partial and "refund" in partial[0].content.lower()
         client = await search.retrieve_keywords(engine, "PP-101")
         assert client and all("PP-101" in h.content for h in client)
     finally:

@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     # Google Gemini Configuration (never expose outside backend)
     google_api_key: str = ""
     google_model: str = "gemini-3.5-flash-lite"
+    google_rewrite_model: str = "gemini-3.5-flash-lite"
     request_timeout_seconds: float = 60.0
 
     system_prompt: str = (

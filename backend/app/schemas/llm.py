@@ -28,6 +28,7 @@ class LLMRequest(BaseModel):
     system_instructions: str | None = None
     messages: list[LLMMessage]
     temperature: float | None = Field(default=0.3, ge=0.0, le=2.0)
+    json_output: bool = False
     max_output_tokens: int | None = Field(default=2048, ge=1)
 
 

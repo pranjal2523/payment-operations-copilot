@@ -43,3 +43,4 @@ AGENTS.md
 /backend/.models/
 /db-backups/
 
+/backend/rca/reports/

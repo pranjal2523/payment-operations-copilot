@@ -9,12 +9,24 @@ from dataclasses import dataclass
 
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError, ServiceUnavailableError
-from app.integrations.llm.gemini_client import GeminiClient, GeminiError
+from app.integrations.llm.gemini_client import (
+    GeminiClient,
+    GeminiError,
+    SearchCall,
+    SearchResult,
+)
 from app.models.conversation import Conversation
 from app.schemas.chat import ChatRequest, ChatResponse
-from app.schemas.llm import LLMMessage, LLMRequest, LLMStreamEventType, LLMUsage
+from app.schemas.llm import (
+    LLMMessage,
+    LLMRequest,
+    LLMStreamEvent,
+    LLMStreamEventType,
+    LLMUsage,
+)
 from app.services.conversation_service import ConversationService
-from app.services.grounding import MARKER, Grounding, KnowledgeBase
+from app.services.grounding import MARKER, RULES, Grounding, KnowledgeBase
+from app.services.query_planner import IDENTIFIER
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +77,7 @@ class ChatService:
     def _build_llm_request(self, messages: list[LLMMessage]) -> LLMRequest:
         return LLMRequest(
             model=self._settings.google_model,
-            system_instructions=self._settings.system_prompt,
+            system_instructions=self._settings.system_prompt + "\n" + RULES,
             messages=messages,
         )
 
@@ -90,15 +102,38 @@ class ChatService:
                 code="missing_credentials",
             )
 
+    async def _search_documents(
+        self, request: LLMRequest, call: SearchCall
+    ) -> Grounding:
+        original = request.messages[-1].content
+        # Never let a model change an exact ID or invent one during routing.
+        query = (
+            original
+            if IDENTIFIER.search(original) or IDENTIFIER.search(call.query)
+            else call.query
+        )
+        hits = await self._knowledge_base.search(query, request.messages[:-1])
+        return Grounding(hits)
+
     async def handle_chat(self, payload: ChatRequest) -> ChatResponse:
         """Execute a complete non-streaming Gemini chat turn and persist both messages."""
         context = await self.prepare_stream(payload)
         conversation = context.conversation
-        grounding = Grounding(await self._knowledge_base.search(payload.message))
-        llm_request = grounding.augment(context.llm_request)
-
+        grounding = Grounding([])
         try:
-            result = await self._gemini_client.generate(llm_request)
+            result = await self._gemini_client.generate(
+                context.llm_request, allow_search=True
+            )
+            if isinstance(result, SearchCall):
+                grounding = await self._search_documents(context.llm_request, result)
+                result = await self._gemini_client.generate(
+                    context.llm_request,
+                    result=SearchResult(result, grounding.references()),
+                )
+                if isinstance(result, SearchCall):
+                    raise GeminiError(
+                        "Repeated search request.", code="invalid_tool_call"
+                    )
         except GeminiError as exc:
             if not exc.retryable and exc.code == "invalid_request":
                 raise BadRequestError(exc.message, code=exc.code) from exc
@@ -152,6 +187,26 @@ class ChatService:
             llm_request=self._build_llm_request(llm_messages),
         )
 
+    async def _stream_turn(
+        self, request: LLMRequest
+    ) -> AsyncIterator[LLMStreamEvent | SearchCall | Grounding]:
+        async for event in self._gemini_client.stream(request, allow_search=True):
+            if not isinstance(event, SearchCall):
+                yield event
+                continue
+            yield event
+            grounding = await self._search_documents(request, event)
+            yield grounding
+            result = SearchResult(event, grounding.references())
+            async for answer in self._gemini_client.stream(request, result=result):
+                if isinstance(answer, SearchCall):
+                    raise GeminiError(
+                        "Repeated search request.", code="invalid_tool_call"
+                    )
+                if answer.type != LLMStreamEventType.STARTED:
+                    yield answer
+            return
+
     async def stream_chat(
         self,
         context: PreparedStreamContext,
@@ -171,47 +226,7 @@ class ChatService:
         )
         if await is_disconnected():
             return
-        yield _sse_frame(
-            "activity",
-            {
-                "step": "retrieving_sources",
-                "label": "Searching P-Pay documents",
-                "status": "in_progress",
-            },
-        )
-        try:
-            hits = await self._knowledge_base.search(llm_request.messages[-1].content)
-        except ServiceUnavailableError as exc:
-            yield _sse_frame(
-                "activity",
-                {
-                    "step": "retrieving_sources",
-                    "label": "Document search failed",
-                    "status": "error",
-                },
-            )
-            yield _sse_frame(
-                "error",
-                {
-                    "code": exc.code,
-                    "message": exc.message,
-                    "retryable": True,
-                    "provider": None,
-                },
-            )
-            return
-        if await is_disconnected():
-            return
-        grounding = Grounding(hits)
-        llm_request = grounding.augment(llm_request)
-        yield _sse_frame(
-            "activity",
-            {
-                "step": "retrieving_sources",
-                "label": f"Retrieved {len(hits)} passages",
-                "status": "completed",
-            },
-        )
+        grounding = Grounding([])
         yield _sse_frame(
             "activity",
             {
@@ -227,13 +242,39 @@ class ChatService:
         generating_activity_sent = False
 
         try:
-            async for event in self._gemini_client.stream(llm_request):
+            async for event in self._stream_turn(llm_request):
                 if await is_disconnected():
                     logger.info(
                         "Client disconnected during SSE stream; aborting persistence",
                         extra={"extra_fields": {"conversation_id": conversation.id}},
                     )
                     return
+
+                if isinstance(event, SearchCall):
+                    yield _sse_frame(
+                        "activity",
+                        {
+                            "step": "retrieving_sources",
+                            "label": "Searching P-Pay documents",
+                            "status": "in_progress",
+                        },
+                    )
+                    if await is_disconnected():
+                        return
+                    continue
+                if isinstance(event, Grounding):
+                    grounding = event
+                    yield _sse_frame(
+                        "activity",
+                        {
+                            "step": "retrieving_sources",
+                            "label": f"Retrieved {len(grounding.sources)} passages",
+                            "status": "completed",
+                        },
+                    )
+                    if await is_disconnected():
+                        return
+                    continue
 
                 if event.type == LLMStreamEventType.STARTED:
                     yield _sse_frame(
@@ -330,6 +371,24 @@ class ChatService:
                         },
                     )
                     return
+        except ServiceUnavailableError as exc:
+            yield _sse_frame(
+                "activity",
+                {
+                    "step": "retrieving_sources",
+                    "label": "Document search failed",
+                    "status": "error",
+                },
+            )
+            yield _sse_frame(
+                "error",
+                {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": True,
+                    "provider": None,
+                },
+            )
         except asyncio.CancelledError:
             logger.info(
                 "SSE stream cancelled; incomplete response not persisted",

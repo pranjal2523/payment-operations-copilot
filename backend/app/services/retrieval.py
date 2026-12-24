@@ -14,10 +14,10 @@ from app.repositories.document_repository import (
     keyword_chunks,
     nearest_chunks,
 )
+from app.services.query_planner import IDENTIFIER, SearchPlan
 
 RRF_K = 60
 CANDIDATES = 20
-IDENTIFIER = re.compile(r"\bPP-(?:[A-Z]+-)?[0-9]+\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,11 @@ class HybridHit(Passage):
 
 
 def fuse(
-    semantic: list[SearchHit], keywords: list[KeywordHit], *, has_identifier: bool
+    semantic: list[SearchHit],
+    keywords: list[KeywordHit],
+    *,
+    has_identifier: bool,
+    limit: int = 5,
 ) -> list[HybridHit]:
     """REQ-028: one vote per ranked list, keyed by database chunk ID."""
     semantic_ranks = {hit.chunk_id: i for i, hit in enumerate(semantic, 1)}
@@ -58,28 +62,61 @@ def fuse(
                 definition,
             )
         )
-    return sorted(results, key=lambda h: (not h.definition, -h.rrf, h.chunk_id))[:5]
+
+    # Source affinity is bounded. Unselected documents still compete via RRF.
+    affinity = {h.chunk_id: h.affinity for h in keywords}
+
+    def priority(hit: HybridHit):
+        return (
+            not hit.definition,
+            -(hit.rrf + affinity.get(hit.chunk_id, 0)),
+            hit.chunk_id,
+        )
+
+    ranked = sorted(results, key=priority)
+    if has_identifier:
+        return ranked[:limit]
+    # Prefer different pages over repeated windows of the same PDF page.
+    pages = set()
+    distinct, overflow = [], []
+    for hit in ranked:
+        key = (hit.file_name, hit.page)
+        if hit.page is not None and key in pages:
+            overflow.append(hit)
+        else:
+            distinct.append(hit)
+            pages.add(key)
+    return (distinct + overflow)[:limit]
 
 
 async def retrieve_keywords(
-    engine: AsyncEngine, question: str, limit: int = 5
+    engine: AsyncEngine,
+    question: str,
+    limit: int = 5,
+    *,
+    original: str | None = None,
+    plan: SearchPlan | None = None,
 ) -> list[KeywordHit]:
-    """Look up a P-Pay identifier or require all remaining English search terms."""
+    """Preserve exact codes, otherwise rank partial and full lexical matches."""
     if not question.strip():
         raise ValueError("Enter a nonempty question")
-    codes = IDENTIFIER.findall(question)
-    # Remove common question framing before PostgreSQL builds its AND query.
-    terms = re.sub(
-        r"^\s*(?:how many|how long|what does|explain)\s+",
-        "",
-        question,
+    raw = original or question
+    codes = IDENTIFIER.findall(raw)
+    cleaned = re.sub(
+        r"\b(?:p-pay|tell|show|list|give|many|long|does|take|mean|explain|or)\b",
+        " ",
+        " ".join([question, *plan.keywords]) if plan else question,
         flags=re.IGNORECASE,
     )
-    if terms != question:
-        terms = re.sub(
-            r"\bdoes\b|\b(?:take|mean)\s*\??$", " ", terms, flags=re.IGNORECASE
-        )
-    return await keyword_chunks(engine, terms, codes, limit)
+    words = list(dict.fromkeys(re.findall(r"\w+", cleaned.lower())))[:24]
+    return await keyword_chunks(
+        engine,
+        words,
+        codes,
+        limit,
+        documents=plan.documents if plan else [],
+        sections=plan.sections if plan else [],
+    )
 
 
 async def retrieve_semantic(
@@ -90,10 +127,21 @@ async def retrieve_semantic(
 
 
 async def retrieve(
-    engine: AsyncEngine, encoder: E5Encoder, question: str
+    engine: AsyncEngine,
+    encoder: E5Encoder,
+    question: str,
+    *,
+    original: str | None = None,
+    plan: SearchPlan | None = None,
 ) -> list[HybridHit]:
     semantic, keywords = await asyncio.gather(
         retrieve_semantic(engine, encoder, question, CANDIDATES),
-        retrieve_keywords(engine, question, CANDIDATES),
+        retrieve_keywords(engine, question, CANDIDATES, original=original, plan=plan),
     )
-    return fuse(semantic, keywords, has_identifier=bool(IDENTIFIER.search(question)))
+    raw = original or question
+    return fuse(
+        semantic,
+        keywords,
+        has_identifier=bool(IDENTIFIER.search(raw)),
+        limit=plan.limit if plan else 5,
+    )

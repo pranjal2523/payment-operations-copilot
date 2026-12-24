@@ -5,8 +5,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.genai import errors as genai_errors
+from google.genai import types
 
-from app.integrations.llm.gemini_client import GeminiClient, GeminiError
+from app.integrations.llm.gemini_client import (
+    GeminiClient,
+    GeminiError,
+    SearchCall,
+    SearchResult,
+    parse_search,
+)
 from app.schemas.llm import LLMMessage, LLMRequest, LLMStreamEventType
 
 
@@ -72,7 +79,10 @@ async def test_gemini_client_generate_and_stream_with_mocked_sdk() -> None:
         LLMStreamEventType.USAGE,
         LLMStreamEventType.COMPLETED,
     ]
-    assert "".join(e.text or "" for e in events if e.type == LLMStreamEventType.DELTA) == "Hello Gemini"
+    assert (
+        "".join(e.text or "" for e in events if e.type == LLMStreamEventType.DELTA)
+        == "Hello Gemini"
+    )
 
 
 async def test_gemini_client_error_classification() -> None:
@@ -95,8 +105,59 @@ async def test_gemini_client_error_classification() -> None:
     assert auth_err.value.code == "authentication_error"
     assert auth_err.value.retryable is False
 
-    mock_sdk.aio.models.generate_content = AsyncMock(side_effect=TimeoutError("timed out"))
+    mock_sdk.aio.models.generate_content = AsyncMock(
+        side_effect=TimeoutError("timed out")
+    )
     with pytest.raises(GeminiError) as timeout_err:
         await client.generate(_sample_request())
     assert timeout_err.value.code == "timeout"
     assert timeout_err.value.retryable is True
+
+
+async def test_native_search_round_trip():
+    sdk = MagicMock()
+    client = GeminiClient("test", client=sdk)
+    part = types.Part(
+        function_call=types.FunctionCall(
+            id="abc", name="search_documents", args={"query": "Explain UPI"}
+        ),
+        thought_signature=b"opaque",
+    )
+    first = types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]
+    )
+    send = AsyncMock(side_effect=[first, SimpleNamespace(text="See [S1].")])
+    sdk.aio.models.generate_content = send
+    call = await client.generate(_sample_request(), allow_search=True)
+    assert isinstance(call, SearchCall)
+    assert call.query == "Explain UPI"
+    config = send.await_args.kwargs["config"]
+    assert config.tools[0].function_declarations[0].name == "search_documents"
+    assert config.automatic_function_calling.disable
+    result = await client.generate(
+        _sample_request(), result=SearchResult(call, [{"id": "S1"}])
+    )
+    assert result.content == "See [S1]."
+    kwargs = send.await_args.kwargs
+    assert kwargs["config"].tools is None
+    model, reply = kwargs["contents"][-2:]
+    assert model.parts[0].thought_signature == b"opaque"
+    assert reply.role == "user"
+    response = reply.parts[0].function_response
+    assert response.id == "abc" and response.response == {"references": [{"id": "S1"}]}
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "allowed", "copies"),
+    [
+        ("other", {"query": "a"}, True, 1),
+        ("search_documents", {"query": " "}, True, 1),
+        ("search_documents", {"query": "q", "extra": 1}, True, 1),
+        ("search_documents", {"query": "q"}, False, 1),
+        ("search_documents", {"query": "q"}, True, 2),
+    ],
+)
+def test_reject_unexpected_calls(name, args, allowed, copies):
+    part = types.Part(function_call=types.FunctionCall(name=name, args=args))
+    with pytest.raises(GeminiError, match="Invalid document search"):
+        parse_search([part] * copies, allowed)
